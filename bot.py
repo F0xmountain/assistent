@@ -42,6 +42,7 @@ import io
 import ipaddress
 import json
 import logging
+import os
 import re
 import shutil
 import sys
@@ -59,6 +60,7 @@ from google import genai
 from google.genai import types
 from telegram import BotCommand, BotCommandScopeChat, LinkPreviewOptions, Update
 from telegram.constants import ChatAction, ParseMode
+from telegram.request import HTTPXRequest
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -85,6 +87,7 @@ MAX_VOICE_SECONDS = 300
 MAX_IMAGE_BYTES = 10_000_000
 MAX_PAGE_BYTES = 2_000_000
 ALERT_COOLDOWN = timedelta(hours=6)
+POLL_STUCK_AFTER = 300    # seconden zonder geslaagde getUpdates: bot herstart zichzelf
 WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
 REPO_BOT_URL = "https://raw.githubusercontent.com/F0xmountain/assistent/main/bot.py"
 RUNNING_VERSION = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:8]
@@ -98,8 +101,9 @@ DEFAULT_FINANCE_FEEDS = [
     "https://feeds.nos.nl/nosnieuwseconomie",
     "https://www.cnbc.com/id/10000664/device/rss/rss.html",
     "https://feeds.content.dowjones.io/public/rss/mw_topstories",
-    "https://finance.yahoo.com/news/rssindex",
-    "https://www.theguardian.com/business/rss",
+    "https://www.ft.com/markets?format=rss",
+    "https://feeds.bbci.co.uk/news/business/rss.xml",
+    "https://www.nu.nl/rss/Economie",
     # Primaire bronnen: centrale banken en statistiek
     "https://www.dnb.nl/en/rss/16451/6882",
     "https://www.ecb.europa.eu/rss/press.html",
@@ -118,6 +122,7 @@ SOURCE_NAMES = {
     "finance.yahoo.com": "Yahoo Finance",
     "nu.nl": "NU.nl",
     "theguardian.com": "The Guardian",
+    "ft.com": "FT",
     "dnb.nl": "DNB",
     "ecb.europa.eu": "ECB",
     "federalreserve.gov": "Fed",
@@ -1987,11 +1992,42 @@ async def on_startup(app: Application) -> None:
         log.info("Weekoverzicht op zondag om %s.", WEEKLY_TIME.strftime("%H:%M"))
     app.job_queue.run_repeating(archive_job, interval=3600, first=30, name="archief")
     app.job_queue.run_repeating(health_job, interval=900, first=60, name="bewaking")
+    app.job_queue.run_repeating(poll_watchdog, interval=60, first=120, name="waakhond")
+
+
+# ---------- Waakhond voor het ophalen van berichten ----------
+# Na een wifi-onderbreking kan getUpdates blijven hangen. We onthouden wanneer
+# het ophalen voor het laatst lukte. Lukt het te lang niet, dan stopt de bot
+# en start systemd hem binnen 10 seconden opnieuw (Restart=always).
+
+last_poll_ok = time.monotonic()
+
+
+class PollRequest(HTTPXRequest):
+    async def do_request(self, url, method, *args, **kwargs):
+        result = await super().do_request(url, method, *args, **kwargs)
+        global last_poll_ok
+        last_poll_ok = time.monotonic()
+        return result
+
+
+async def poll_watchdog(context: ContextTypes.DEFAULT_TYPE) -> None:
+    stuck = time.monotonic() - last_poll_ok
+    if stuck > POLL_STUCK_AFTER:
+        log.error("Al %d seconden geen berichten opgehaald. Bot herstart zichzelf.", stuck)
+        logging.shutdown()
+        os._exit(1)
 
 
 def main() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    app = ApplicationBuilder().token(TELEGRAM_TOKEN).post_init(on_startup).build()
+    app = (
+        ApplicationBuilder()
+        .token(TELEGRAM_TOKEN)
+        .get_updates_request(PollRequest(connect_timeout=10, read_timeout=20, pool_timeout=10))
+        .post_init(on_startup)
+        .build()
+    )
     private = filters.ChatType.PRIVATE
     images = filters.PHOTO | filters.Document.IMAGE
     audio = filters.VOICE | filters.AUDIO
