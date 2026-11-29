@@ -15,6 +15,9 @@ Gebruik:
   Link sturen, eventueel met een vraag erbij
   "Herinner me vrijdag om 9 aan de tandarts"
   "Elke maandag om 8 vuilnis buiten zetten"
+  "Zet dinsdag 14:00 tandarts in mijn agenda"   (Google Agenda)
+  "Zet melk op de boodschappenlijst", "onthoud dat mijn fietsslot 4821 is"
+  /afspraken, /boodschappen, /taken, /notities
   /briefje, /week, /agenda, /weer, /status, /gebruik, /bronnen, /versie
   /herinner 10m thee        vaste notatie blijft ook werken
   /lijst, /verwijder 2, /reset, /help
@@ -32,6 +35,9 @@ Optionele instellingen in assistent.env:
   LONGITUDE=4.90
   TEMP_ALERT=85             melding boven deze CPU-temperatuur (°C)
   DISK_ALERT=90             melding boven dit schijfgebruik (%)
+  GOOGLE_CALENDAR_ID=...    agenda-ID uit Google Agenda (Instellingen > Agenda integreren);
+                            deel die agenda met het serviceaccount ("wijzigingen aanbrengen")
+  GOOGLE_KEY_FILE=/etc/assistent/google-agenda.json   JSON-sleutel van dat serviceaccount
 """
 
 import asyncio
@@ -74,6 +80,8 @@ CONFIG_PATH = Path("/etc/assistent/assistent.env")
 DATA_DIR = Path("/opt/assistent/data")
 REMINDERS_FILE = DATA_DIR / "herinneringen.json"
 ARCHIVE_FILE = DATA_DIR / "nieuwsarchief.json"
+LISTS_FILE = DATA_DIR / "lijsten.json"
+NOTES_FILE = DATA_DIR / "notities.json"
 TZ = ZoneInfo("Europe/Amsterdam")
 NEW_YORK = ZoneInfo("America/New_York")
 ARCHIVE_DAYS = 8          # zo lang blijven berichten in het archief
@@ -174,7 +182,8 @@ SYSTEM_PROMPT = (
     "Antwoord in het Nederlands, tenzij de gebruiker een andere taal gebruikt. "
     "Wees kort en to the point. Gebruik geen tabellen of zware opmaak. "
     "Je kunt zelf geen acties uitvoeren en geen websites bezoeken. "
-    "De bot zet zelf herinneringen als de gebruiker daar in gewone taal om vraagt, "
+    "De bot zet zelf herinneringen, afspraken in de Google Agenda, boodschappen, taken en "
+    "notities als de gebruiker daar in gewone taal om vraagt, "
     "en vat links en foto's samen als de gebruiker die stuurt. "
     "Als je iets niet zeker weet, zeg dat eerlijk."
 )
@@ -281,6 +290,13 @@ HELP_TEXT = (
     "'Elke 1e van de maand om 10:00 huur checken'\n"
     "/lijst: toon herinneringen\n"
     "/verwijder 2: verwijder nummer 2\n\n"
+    "Afspraken: 'zet dinsdag 14:00 tandarts in mijn agenda'\n"
+    "/afspraken: komende 14 dagen, /afspraken weg 2\n\n"
+    "Lijsten: 'zet melk en eieren op de boodschappenlijst'\n"
+    "/boodschappen, /taken: toon lijst\n"
+    "/boodschappen af 2: afstrepen, /boodschappen leeg\n\n"
+    "Notities: 'onthoud dat mijn fietsslot 4821 is'\n"
+    "/notities, /notities zoek fiets, /notities weg 2\n\n"
     "/briefje: briefje nu\n"
     "/week: weekoverzicht nu\n"
     "/agenda: cijfers en rentebesluiten komende week\n"
@@ -297,6 +313,10 @@ BOT_COMMANDS = [
     ("weer", "Weer: komend uur en per dagdeel"),
     ("week", "Financieel weekoverzicht"),
     ("agenda", "Cijfers en rentebesluiten komende week"),
+    ("afspraken", "Jouw Google Agenda, komende 14 dagen"),
+    ("boodschappen", "Boodschappenlijst"),
+    ("taken", "Takenlijst"),
+    ("notities", "Bewaarde notities"),
     ("lijst", "Toon herinneringen"),
     ("verwijder", "Verwijder herinnering, bijv. /verwijder 2"),
     ("herinner", "Herinnering, bijv. /herinner 10m thee"),
@@ -360,6 +380,8 @@ LONGITUDE = float(CONFIG.get("LONGITUDE") or 4.90)
 FRED_API_KEY = (CONFIG.get("FRED_API_KEY") or "").strip()
 TEMP_ALERT = float(CONFIG.get("TEMP_ALERT") or 85)
 DISK_ALERT = float(CONFIG.get("DISK_ALERT") or 90)
+GCAL_ID = (CONFIG.get("GOOGLE_CALENDAR_ID") or "").strip()
+GCAL_KEY_FILE = Path(CONFIG.get("GOOGLE_KEY_FILE") or "/etc/assistent/google-agenda.json")
 
 gemini = genai.Client(api_key=GEMINI_API_KEY)
 history = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
@@ -1179,6 +1201,16 @@ async def build_brief() -> str:
         blocks.append("📅 <b>Agenda</b>\n" + esc("\n".join(agenda)))
     else:
         blocks.append("📅 Agenda: geen grote cijfers of rentebesluiten vandaag en morgen.")
+    if gcal_enabled():
+        try:
+            mine = await gcal_events(now, datetime.combine(today + timedelta(days=1), dtime.max, TZ))
+            if mine:
+                blocks.append("📆 <b>Jouw afspraken</b>\n" + esc("\n".join(gcal_line(e, today) for e in mine)))
+        except Exception as exc:
+            log.warning("Google Agenda voor briefje mislukt: %s", exc)
+    open_tasks = load_lists()["taken"]
+    if open_tasks:
+        blocks.append("✅ <b>Open taken</b>\n" + esc("\n".join(f"• {t}" for t in open_tasks[:8])))
     footer = f"🗞️ {len(finance_items) + len(general_items)} berichten uit {len(sources)} bronnen, afgelopen 24 uur."
 
     system = BRIEF_PROMPT + (WEEKEND_ADDITION if now.weekday() >= 5 else "")
@@ -1724,6 +1756,399 @@ async def cmd_verwijder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await update.effective_message.reply_text(f"Verwijderd: {r['text']}")
 
 
+# ---------- Lijsten: boodschappen en taken ----------
+
+LIST_NAMES = {"boodschappen": "🛒 Boodschappen", "taken": "✅ Taken"}
+LIST_HINT = re.compile(
+    r"\b(boodschap\w*|takenlijst|to-?do\w*|lijst(je)?)\b|\bop (de|mijn) lijst\b",
+    re.IGNORECASE,
+)
+LIST_PROMPT = (
+    "Je zet een bericht over een boodschappenlijst of takenlijst om naar JSON. "
+    "Geef alleen JSON terug met deze velden: "
+    "'actie' ('toevoegen', 'afstrepen', 'tonen' of 'geen'); "
+    "'lijst' ('boodschappen' voor dingen om te kopen, 'taken' voor dingen om te doen); "
+    "'items' (lijst met korte omschrijvingen, elk item apart, zonder hoeveelheid-zinnen eromheen). "
+    "Gaat het bericht niet over zo'n lijst, of is het een herinnering op een tijdstip, "
+    "zet actie dan op 'geen'."
+)
+
+
+def load_lists() -> dict:
+    data = {}
+    if LISTS_FILE.exists():
+        try:
+            data = json.loads(LISTS_FILE.read_text())
+        except (json.JSONDecodeError, OSError):
+            log.error("Kon %s niet lezen; begin met lege lijsten.", LISTS_FILE.name)
+    return {name: list(data.get(name) or []) for name in LIST_NAMES}
+
+
+def save_lists(data: dict) -> None:
+    tmp = LISTS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+    tmp.replace(LISTS_FILE)
+
+
+def list_text(name: str, items: list[str]) -> str:
+    if not items:
+        return f"{LIST_NAMES[name]}: leeg."
+    lines = [f"{i}. {item}" for i, item in enumerate(items, start=1)]
+    return f"{LIST_NAMES[name]}\n" + "\n".join(lines)
+
+
+def add_items(name: str, items: list[str]) -> list[str]:
+    data = load_lists()
+    have = {x.lower() for x in data[name]}
+    added = []
+    for item in items:
+        item = item.strip()[:100]
+        if item and item.lower() not in have:
+            data[name].append(item)
+            have.add(item.lower())
+            added.append(item)
+    save_lists(data)
+    return added
+
+
+def remove_items(name: str, items: list[str]) -> list[str]:
+    """Streep af op nummer of op naam (ook een deel van de naam)."""
+    data = load_lists()
+    current = data[name]
+    picked = set()
+    for item in items:
+        item = item.strip().lower()
+        if not item:
+            continue
+        if item.isdigit():
+            if 1 <= int(item) <= len(current):
+                picked.add(int(item) - 1)
+            continue
+        for i, x in enumerate(current):
+            if i not in picked and (x.lower() == item or item in x.lower()):
+                picked.add(i)
+                break
+    removed = [current[i] for i in sorted(picked)]
+    data[name] = [x for i, x in enumerate(current) if i not in picked]
+    save_lists(data)
+    return removed
+
+
+async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE, name: str) -> None:
+    msg = update.effective_message
+    args = context.args or []
+    word = args[0].lower() if args else ""
+    rest = " ".join(args[1:])
+    if not args:
+        await msg.reply_text(list_text(name, load_lists()[name]))
+    elif word in ("af", "weg", "klaar", "gedaan"):
+        parts = rest.replace(",", " ").split()
+        removed = remove_items(name, parts if parts and all(p.isdigit() for p in parts) else [rest])
+        if removed:
+            await msg.reply_text("Afgestreept: " + ", ".join(removed) + "\n\n" + list_text(name, load_lists()[name]))
+        else:
+            await msg.reply_text(f"Niet gevonden. Gebruik bijvoorbeeld /{name} af 2")
+    elif word == "leeg":
+        data = load_lists()
+        data[name] = []
+        save_lists(data)
+        await msg.reply_text(f"{LIST_NAMES[name]}: lijst leeggemaakt.")
+    else:
+        added = add_items(name, re.split(r"\s*,\s*", " ".join(args)))
+        note = "Toegevoegd: " + ", ".join(added) if added else "Stond er al op."
+        await msg.reply_text(note + "\n\n" + list_text(name, load_lists()[name]))
+
+
+async def cmd_boodschappen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await guard(update):
+        await list_command(update, context, "boodschappen")
+
+
+async def cmd_taken(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await guard(update):
+        await list_command(update, context, "taken")
+
+
+async def handle_list_text(msg, text: str) -> bool:
+    """Lijstverzoek in gewone taal. True als het afgehandeld is."""
+    response = await generate(text, LIST_PROMPT, json_output=True)
+    try:
+        data = json.loads(response.text or "{}")
+    except ValueError:
+        return False
+    action = data.get("actie")
+    name = data.get("lijst") if data.get("lijst") in LIST_NAMES else "boodschappen"
+    items = [str(x) for x in data.get("items") or [] if str(x).strip()]
+    if action == "tonen":
+        await msg.reply_text(list_text(name, load_lists()[name]))
+    elif action == "toevoegen" and items:
+        added = add_items(name, items)
+        note = "Toegevoegd: " + ", ".join(added) if added else "Stond er al op."
+        await msg.reply_text(note + "\n\n" + list_text(name, load_lists()[name]))
+    elif action == "afstrepen" and items:
+        removed = remove_items(name, items)
+        note = "Afgestreept: " + ", ".join(removed) if removed else "Die staat niet op de lijst."
+        await msg.reply_text(note + "\n\n" + list_text(name, load_lists()[name]))
+    else:
+        return False
+    return True
+
+
+# ---------- Notities ----------
+
+NOTE_RE = re.compile(r"^\s*(?:onthoud|noteer|bewaar)\s*(?:even\s*)?(?:dat|:)?\s+(.{3,})$", re.IGNORECASE | re.DOTALL)
+WORD_RE = re.compile(r"[a-zA-Z0-9à-ÿ]{4,}")
+NOTE_STOPWORDS = {"wat", "waar", "wanneer", "heb", "hebben", "mijn", "deze", "die", "dat", "weet",
+                  "jij", "nog", "voor", "met", "van", "over", "welke", "hoe", "het", "een", "was", "zijn"}
+
+
+def note_words(text: str) -> set[str]:
+    return {w.lower() for w in WORD_RE.findall(text)} - NOTE_STOPWORDS
+
+
+def matching_notes(question: str, limit: int = 8) -> list[dict]:
+    """Notities die woorden delen met de vraag. Alleen die gaan mee naar Gemini."""
+    words = note_words(question)
+    if not words:
+        return []
+    scored = []
+    for n in load_json(NOTES_FILE):
+        nw = note_words(n["text"])
+        hits = sum(1 for w in words if any(w in x or x in w for x in nw))
+        if hits:
+            scored.append((hits, n))
+    scored.sort(key=lambda t: -t[0])
+    return [n for _, n in scored[:limit]]
+
+
+def add_note(text: str) -> dict:
+    notes = load_json(NOTES_FILE)
+    n = {"id": max((x["id"] for x in notes), default=0) + 1,
+         "text": text.strip()[:500], "datum": datetime.now(TZ).strftime("%d-%m-%Y")}
+    notes.append(n)
+    save_json(NOTES_FILE, notes)
+    return n
+
+
+async def cmd_notities(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await guard(update):
+        return
+    msg = update.effective_message
+    args = context.args or []
+    notes = load_json(NOTES_FILE)
+    if args and args[0].lower() in ("weg", "vergeet", "verwijder"):
+        try:
+            n = notes[int(args[1]) - 1]
+        except (IndexError, ValueError):
+            await msg.reply_text("Gebruik: /notities weg 2 (nummer uit /notities)")
+            return
+        save_json(NOTES_FILE, [x for x in notes if x["id"] != n["id"]])
+        await msg.reply_text(f"Notitie verwijderd: {n['text']}")
+        return
+    if args and args[0].lower() == "zoek":
+        shown = matching_notes(" ".join(args[1:]), limit=20)
+        numbers = {x["id"]: i for i, x in enumerate(notes, start=1)}
+        if not shown:
+            await msg.reply_text("Geen notitie gevonden.")
+            return
+        await reply_long(msg, "\n".join(f"{numbers[n['id']]}. {n['text']} ({n['datum']})" for n in shown))
+        return
+    if args:
+        n = add_note(" ".join(args))
+        await msg.reply_text(f"Genoteerd: {n['text']}")
+        return
+    if not notes:
+        await msg.reply_text("Nog geen notities. Schrijf bijvoorbeeld: 'onthoud dat mijn fietsslot 4821 is'")
+        return
+    await reply_long(msg, "📝 Notities\n" + "\n".join(
+        f"{i}. {n['text']} ({n['datum']})" for i, n in enumerate(notes, start=1)))
+
+
+# ---------- Google Agenda ----------
+# De bot gebruikt een eigen Google-serviceaccount. Jij deelt een agenda met dat
+# account; jij ziet de afspraken op je telefoon en Google laat zien wie ze maakte.
+
+GCAL_API = "https://www.googleapis.com/calendar/v3"
+GCAL_HINT = re.compile(r"\b(agenda|afspraak|afspraken|kalender|inplannen|plan\w* in)\b", re.IGNORECASE)
+GCAL_PROMPT = (
+    "Je zet een bericht over een persoonlijke agenda om naar JSON. Huidige datum en tijd in "
+    "Amsterdam: {now}. Geef alleen JSON terug met deze velden: "
+    "'actie' ('toevoegen', 'tonen' of 'geen'); "
+    "'titel' (korte titel van de afspraak); "
+    "'hele_dag' (true als er geen tijd genoemd is); "
+    "'start' (ISO 8601 met tijdzone, bijvoorbeeld 2026-12-01T14:00:00+01:00; bij hele_dag alleen de datum); "
+    "'duur_minuten' (getal, 60 als het niet genoemd is); "
+    "'locatie' (of lege tekst); "
+    "'dagen' (bij tonen: hoeveel dagen vooruit, standaard 7). "
+    "Gaat het over de economische agenda (cijfers, rentebesluiten), of niet over een persoonlijke "
+    "agenda, zet actie dan op 'geen'."
+)
+_gcal_creds = None
+
+
+def gcal_enabled() -> bool:
+    return bool(GCAL_ID and GCAL_KEY_FILE.exists())
+
+
+def _gcal_token() -> str:
+    global _gcal_creds
+    from google.auth.transport.requests import Request
+    from google.oauth2 import service_account
+    if _gcal_creds is None:
+        _gcal_creds = service_account.Credentials.from_service_account_file(
+            str(GCAL_KEY_FILE), scopes=["https://www.googleapis.com/auth/calendar.events"]
+        )
+    if not _gcal_creds.valid:
+        _gcal_creds.refresh(Request())
+    return _gcal_creds.token
+
+
+async def gcal_request(method: str, path: str, **kwargs) -> dict:
+    token = await asyncio.to_thread(_gcal_token)
+    url = f"{GCAL_API}/calendars/{GCAL_ID}{path}"
+    async with httpx.AsyncClient(timeout=20) as client:
+        r = await client.request(method, url, headers={"Authorization": f"Bearer {token}"}, **kwargs)
+        r.raise_for_status()
+        return r.json() if r.content else {}
+
+
+async def gcal_events(start: datetime, end: datetime) -> list[dict]:
+    data = await gcal_request("GET", "/events", params={
+        "timeMin": start.isoformat(), "timeMax": end.isoformat(),
+        "singleEvents": "true", "orderBy": "startTime", "maxResults": 50,
+    })
+    return data.get("items") or []
+
+
+def gcal_who(ev: dict) -> str:
+    creator = ev.get("creator") or {}
+    if creator.get("self") or creator.get("email", "").endswith("gserviceaccount.com"):
+        return "bot"
+    return creator.get("displayName") or creator.get("email", "").split("@")[0] or "onbekend"
+
+
+def gcal_line(ev: dict, today: date) -> str:
+    s = ev.get("start") or {}
+    if "dateTime" in s:
+        dt = datetime.fromisoformat(s["dateTime"]).astimezone(TZ)
+        when = f"{day_label(dt.date(), today)} {dt.strftime('%H:%M')}"
+    else:
+        when = f"{day_label(date.fromisoformat(s['date']), today)} hele dag"
+    place = f" ({ev['location']})" if ev.get("location") else ""
+    return f"{when}: {ev.get('summary') or '(geen titel)'}{place} · door {gcal_who(ev)}"
+
+
+async def gcal_upcoming(days: int = 7) -> list[dict]:
+    now = datetime.now(TZ)
+    return await gcal_events(now, now + timedelta(days=days))
+
+
+async def gcal_add(title: str, start, all_day: bool, minutes: int, location: str) -> dict:
+    stamp = datetime.now(TZ).strftime("%d-%m-%Y %H:%M")
+    body = {
+        "summary": title[:200],
+        "description": f"Toegevoegd door de Telegram-bot op {stamp}.",
+    }
+    if location:
+        body["location"] = location[:200]
+    if all_day:
+        d = start if isinstance(start, date) and not isinstance(start, datetime) else start.date()
+        body["start"] = {"date": d.isoformat()}
+        body["end"] = {"date": (d + timedelta(days=1)).isoformat()}
+    else:
+        body["start"] = {"dateTime": start.isoformat(), "timeZone": "Europe/Amsterdam"}
+        body["end"] = {"dateTime": (start + timedelta(minutes=minutes)).isoformat(),
+                       "timeZone": "Europe/Amsterdam"}
+    return await gcal_request("POST", "/events", json=body)
+
+
+GCAL_OFF_TEXT = (
+    "De Google Agenda is nog niet gekoppeld. Zet GOOGLE_CALENDAR_ID in assistent.env "
+    "en de sleutel in /etc/assistent/google-agenda.json."
+)
+
+
+async def show_gcal(msg, days: int = 14) -> None:
+    events = await gcal_upcoming(days)
+    today = datetime.now(TZ).date()
+    numbered = [f"{i}. {gcal_line(ev, today)}" for i, ev in enumerate(events, start=1)]
+    text = "📆 Afspraken komende %d dagen\n" % days + ("\n".join(numbered) or "Niets gepland.")
+    await reply_long(msg, text)
+
+
+async def cmd_afspraken(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await guard(update):
+        return
+    msg = update.effective_message
+    if not gcal_enabled():
+        await msg.reply_text(GCAL_OFF_TEXT)
+        return
+    args = context.args or []
+    try:
+        if args and args[0].lower() in ("weg", "verwijder"):
+            events = await gcal_upcoming(14)
+            try:
+                ev = events[int(args[1]) - 1]
+            except (IndexError, ValueError):
+                await msg.reply_text("Gebruik: /afspraken weg 2 (nummer uit /afspraken)")
+                return
+            await gcal_request("DELETE", f"/events/{ev['id']}")
+            await msg.reply_text(f"Verwijderd uit je agenda: {ev.get('summary')}")
+            return
+        days = int(args[0]) if args and args[0].isdigit() else 14
+        await show_gcal(msg, min(days, 60))
+    except Exception as exc:
+        log.error("Google Agenda mislukt: %s", exc)
+        await msg.reply_text("Google Agenda gaf een fout. Kijk in het logboek.")
+
+
+async def handle_gcal_text(msg, text: str) -> bool:
+    """Agendaverzoek in gewone taal. True als het afgehandeld is."""
+    now = datetime.now(TZ)
+    prompt = GCAL_PROMPT.format(now=f"{now.isoformat(timespec='minutes')} ({DAGEN[now.weekday()]})")
+    response = await generate(text, prompt, json_output=True)
+    try:
+        data = json.loads(response.text or "{}")
+    except ValueError:
+        return False
+    action = data.get("actie")
+    if action not in ("toevoegen", "tonen"):
+        return False
+    if not gcal_enabled():
+        await msg.reply_text(GCAL_OFF_TEXT)
+        return True
+    try:
+        if action == "tonen":
+            await show_gcal(msg, max(1, min(int(data.get("dagen") or 7), 60)))
+            return True
+        title = str(data.get("titel") or "").strip()
+        raw = str(data.get("start") or "")
+        all_day = bool(data.get("hele_dag")) or len(raw) == 10
+        if all_day:
+            start = date.fromisoformat(raw[:10])
+            ok = now.date() <= start <= now.date() + timedelta(days=730)
+        else:
+            start = datetime.fromisoformat(raw)
+            if start.tzinfo is None:
+                start = start.replace(tzinfo=TZ)
+            ok = now - timedelta(hours=1) < start < now + timedelta(days=730)
+        if not title or not ok:
+            await msg.reply_text("Ik kon geen titel of moment vinden. Probeer: 'zet dinsdag 14:00 tandarts in mijn agenda'")
+            return True
+        minutes = max(5, min(int(data.get("duur_minuten") or 60), 24 * 60))
+        ev = await gcal_add(title, start, all_day, minutes, str(data.get("locatie") or ""))
+        await msg.reply_text(
+            "In je Google Agenda gezet:\n" + gcal_line(ev, now.date())
+            + "\n(Klopt het niet? /afspraken toont nummers, /afspraken weg 1 verwijdert.)"
+        )
+    except (ValueError, TypeError):
+        await msg.reply_text("Ik kon de datum niet lezen. Probeer: 'zet 3 december 10:00 kapper in mijn agenda'")
+    except Exception as exc:
+        log.error("Google Agenda mislukt: %s", exc)
+        await msg.reply_text("Google Agenda gaf een fout. Kijk in het logboek.")
+    return True
+
+
 # ---------- Links samenvatten ----------
 
 async def is_public_host(host: str) -> bool:
@@ -1811,6 +2236,13 @@ async def ask_gemini(chat_id: int, question: str) -> str:
         except Exception as exc:
             log.warning("Weer mislukt: %s", exc)
 
+    notes = matching_notes(question)
+    if notes:
+        system += (
+            " Notities die je eigenaar eerder liet bewaren, gebruik ze als ze bij de vraag passen:\n"
+            + "\n".join(f"- {n['text']} (bewaard {n['datum']})" for n in notes)
+        )
+
     user_msg = types.Content(role="user", parts=[types.Part(text=question)])
     response = await generate(list(hist) + [user_msg], system)
     answer = (response.text or "").strip() or "(Geen antwoord ontvangen.)"
@@ -1834,6 +2266,20 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
         question = (text[:url_match.start()] + text[url_match.end():]).strip()
         await summarize_link(msg, url, question)
         return
+
+    note = NOTE_RE.match(text)
+    if note and not REMINDER_HINT.search(text):
+        n = add_note(note.group(1))
+        await msg.reply_text(f"Genoteerd: {n['text']}\n(Alles zien: /notities)")
+        return
+
+    for hint, handler in ((GCAL_HINT, handle_gcal_text), (LIST_HINT, handle_list_text)):
+        if hint.search(text):
+            try:
+                if await handler(msg, text):
+                    return
+            except Exception as exc:
+                log.error("Fout bij verzoek lezen: %s", exc)
 
     if REMINDER_HINT.search(text):
         try:
@@ -2045,6 +2491,10 @@ def main() -> None:
     app.add_handler(CommandHandler("lijst", cmd_lijst, filters=private))
     app.add_handler(CommandHandler("verwijder", cmd_verwijder, filters=private))
     app.add_handler(CommandHandler("reset", cmd_reset, filters=private))
+    app.add_handler(CommandHandler("afspraken", cmd_afspraken, filters=private))
+    app.add_handler(CommandHandler("boodschappen", cmd_boodschappen, filters=private))
+    app.add_handler(CommandHandler("taken", cmd_taken, filters=private))
+    app.add_handler(CommandHandler("notities", cmd_notities, filters=private))
     app.add_handler(MessageHandler(private & audio, on_voice))
     app.add_handler(MessageHandler(private & images, on_photo))
     app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, on_text))
