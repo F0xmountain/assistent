@@ -534,7 +534,9 @@ def fmt(dt: datetime) -> str:
 
 def strip_tags(text: str) -> str:
     text = re.sub(r"<[^>]+>", " ", text)
-    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+    # Sommige feeds coderen dubbel ("&amp;amp;"): pak tot twee keer uit.
+    text = html.unescape(html.unescape(text))
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def esc(text: str) -> str:
@@ -823,7 +825,8 @@ def insert_links(text: str, by_id: dict[str, dict]) -> str:
                 if link not in links:
                     links.append(link)
         return " ".join(links)
-    return CODE_RE.sub(repl, esc(text)).replace("</a>)(<a", "</a>) (<a")
+    # Gemini neemt soms codes als "&amp;" of "&#39;" over: eerst uitpakken, dan pas escapen.
+    return CODE_RE.sub(repl, esc(html.unescape(text))).replace("</a>)(<a", "</a>) (<a")
 
 
 # ---------- Nieuwsarchief ----------
@@ -2465,6 +2468,15 @@ async def poll_watchdog(context: ContextTypes.DEFAULT_TYPE) -> None:
         os._exit(1)
 
 
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Korte regel bij netwerkhaperingen in plaats van een lange foutmelding."""
+    from telegram.error import NetworkError, TimedOut
+    if isinstance(context.error, (NetworkError, TimedOut)):
+        log.warning("Netwerkhapering met Telegram (wordt vanzelf opnieuw geprobeerd): %s", context.error)
+    else:
+        log.error("Onverwachte fout", exc_info=context.error)
+
+
 def main() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     app = (
@@ -2478,6 +2490,7 @@ def main() -> None:
     images = filters.PHOTO | filters.Document.IMAGE
     audio = filters.VOICE | filters.AUDIO
 
+    app.add_error_handler(on_error)
     app.add_handler(CommandHandler(["start", "help"], cmd_help, filters=private))
     app.add_handler(CommandHandler("briefje", cmd_briefje, filters=private))
     app.add_handler(CommandHandler("week", cmd_week, filters=private))
