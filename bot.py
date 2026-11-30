@@ -84,6 +84,7 @@ LISTS_FILE = DATA_DIR / "lijsten.json"
 NOTES_FILE = DATA_DIR / "notities.json"
 EXPENSES_FILE = DATA_DIR / "uitgaven.json"
 BREAKING_FILE = DATA_DIR / "breaking.json"
+OPEN_FILE = DATA_DIR / "open_eindjes.json"
 TZ = ZoneInfo("Europe/Amsterdam")
 NEW_YORK = ZoneInfo("America/New_York")
 ARCHIVE_DAYS = 8          # zo lang blijven berichten in het archief
@@ -338,7 +339,8 @@ HELP_TEXT = (
     "/notities, /notities zoek fiets, /notities weg 2\n\n"
     "Bonnetje: stuur een foto, /uitgaven toont deze maand\n"
     "Lang spraakbericht of 'actiepunten': taken komen op /taken\n"
-    "/dag: je dag op een rij, /luister: briefje als spraakbericht\n\n"
+    "/dag: je dag op een rij, /luister: briefje als spraakbericht\n"
+    "Open eindjes: 'ik wacht op de offerte van Jan', /open, /open klaar 2\n\n"
     "/briefje: briefje nu\n"
     "/week: weekoverzicht nu\n"
     "/agenda: cijfers en rentebesluiten komende week\n"
@@ -356,6 +358,7 @@ BOT_COMMANDS = [
     ("week", "Financieel weekoverzicht"),
     ("agenda", "Cijfers en rentebesluiten komende week"),
     ("dag", "Je dag op een rij"),
+    ("open", "Open eindjes: waar wacht ik nog op?"),
     ("luister", "Briefje als spraakbericht"),
     ("afspraken", "Jouw Google Agenda, komende 14 dagen"),
     ("uitgaven", "Uitgaven deze maand"),
@@ -1372,6 +1375,11 @@ async def build_brief() -> str:
     plan = await build_day_plan()
     if plan:
         blocks.append("🧭 <b>Je dag</b>\n" + esc(plan))
+    opens = open_items()
+    if opens:
+        old = [x for x in opens if open_age(x) >= OPEN_OLD_DAYS]
+        head = f"🧵 <b>Open eindjes</b> ({len(opens)}" + (f", {len(old)} al lang" if old else "") + ")"
+        blocks.append(head + "\n" + esc("\n".join(open_line(x) for x in opens[:6])))
     open_tasks = load_lists()["taken"]
     if open_tasks:
         blocks.append("✅ <b>Open taken</b>\n" + esc("\n".join(f"• {t}" for t in open_tasks[:8])))
@@ -2399,6 +2407,130 @@ async def handle_gcal_text(msg, text: str) -> bool:
     return True
 
 
+# ---------- Open eindjes ----------
+# Dingen die nog niet zijn afgehandeld: waar je op wacht (antwoord, offerte,
+# terugbetaling) of wat je nog moet afronden. Met hoe lang het al openstaat.
+
+OPEN_HINT = re.compile(
+    r"\b(open\s*eind\w*|openstaand\w*|staat (er )?nog open|wat (staat|ligt) er nog|"
+    r"wacht(en|end)? (nog )?op|nog geen (antwoord|reactie|bericht)|afgehandeld|is binnen|"
+    r"heeft gereageerd|is geregeld|is opgelost)\b",
+    re.IGNORECASE,
+)
+OPEN_PROMPT = (
+    "Je beheert de lijst 'open eindjes' van je eigenaar: dingen die nog niet afgehandeld zijn, "
+    "vooral waar hij op wacht (antwoord, offerte, pakket, terugbetaling) of wat hij nog moet afronden. "
+    "Huidige lijst:\n{lijst}\n\n"
+    "Zet het bericht om naar JSON met: 'actie' ('toevoegen', 'afhandelen', 'tonen' of 'geen'); "
+    "'tekst' (bij toevoegen: korte omschrijving, bijvoorbeeld 'Antwoord van Jan over offerte'); "
+    "'wie' (bij toevoegen: persoon of bedrijf waar het om draait, of leeg); "
+    "'soort' (bij toevoegen: 'wacht' als hij op iemand wacht, 'doen' als hij zelf iets moet afronden); "
+    "'nummers' (bij afhandelen: de nummers uit de lijst die nu klaar zijn). "
+    "Is het een gewone vraag of geen open eindje, zet actie dan op 'geen'."
+)
+OPEN_OLD_DAYS = 5   # vanaf zoveel dagen noemt de bot een eindje 'lang open'
+
+
+def open_items() -> list[dict]:
+    return sorted(load_json(OPEN_FILE), key=lambda x: x["sinds"])
+
+
+def open_age(item: dict) -> int:
+    return (datetime.now(TZ).date() - date.fromisoformat(item["sinds"][:10])).days
+
+
+def open_line(item: dict) -> str:
+    days = open_age(item)
+    age = "vandaag" if days == 0 else ("gisteren" if days == 1 else f"{days} dagen")
+    icon = "⏳" if item.get("soort") == "wacht" else "🔧"
+    warn = " ⚠️" if days >= OPEN_OLD_DAYS else ""
+    who = f" ({item['wie']})" if item.get("wie") else ""
+    return f"{icon} {item['tekst']}{who} · {age}{warn}"
+
+
+def open_text() -> str:
+    items = open_items()
+    if not items:
+        return "🧵 Geen open eindjes. Alles is afgehandeld."
+    lines = [f"{i}. {open_line(x)}" for i, x in enumerate(items, start=1)]
+    return "🧵 Open eindjes\n" + "\n".join(lines) + "\n\n(Klaar? /open klaar 2, of zeg 'Jan heeft gereageerd')"
+
+
+def add_open(text: str, who: str = "", kind: str = "wacht") -> dict:
+    items = load_json(OPEN_FILE)
+    item = {
+        "id": max((x["id"] for x in items), default=0) + 1,
+        "tekst": text.strip()[:200],
+        "wie": who.strip()[:60],
+        "soort": kind if kind in ("wacht", "doen") else "wacht",
+        "sinds": datetime.now(TZ).isoformat(timespec="minutes"),
+    }
+    items.append(item)
+    save_json(OPEN_FILE, items)
+    return item
+
+
+def close_open(numbers: list[int]) -> list[dict]:
+    items = open_items()
+    done = [items[n - 1] for n in sorted(set(numbers)) if 1 <= n <= len(items)]
+    ids = {x["id"] for x in done}
+    save_json(OPEN_FILE, [x for x in load_json(OPEN_FILE) if x["id"] not in ids])
+    return done
+
+
+async def cmd_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await guard(update):
+        return
+    msg = update.effective_message
+    args = context.args or []
+    if args and args[0].lower() in ("klaar", "af", "weg", "gedaan"):
+        try:
+            numbers = [int(a) for a in " ".join(args[1:]).replace(",", " ").split()]
+        except ValueError:
+            numbers = []
+        done = close_open(numbers)
+        if not done:
+            await msg.reply_text("Gebruik: /open klaar 2 (nummer uit /open)")
+            return
+        await msg.reply_text("✅ Afgehandeld: " + ", ".join(x["tekst"] for x in done) + "\n\n" + open_text())
+        return
+    if args:
+        item = add_open(" ".join(args))
+        await msg.reply_text(f"🧵 Genoteerd als open eindje: {item['tekst']}")
+        return
+    await msg.reply_text(open_text())
+
+
+async def handle_open_text(msg, text: str) -> bool:
+    """Open eindje in gewone taal. True als het afgehandeld is."""
+    items = open_items()
+    lijst = "\n".join(f"{i}. {x['tekst']} ({x.get('wie') or '-'})" for i, x in enumerate(items, start=1)) or "(leeg)"
+    response = await generate(text, OPEN_PROMPT.format(lijst=lijst), json_output=True)
+    try:
+        data = json.loads(response.text or "{}")
+    except ValueError:
+        return False
+    action = data.get("actie")
+    if action == "tonen":
+        await msg.reply_text(open_text())
+    elif action == "toevoegen" and str(data.get("tekst") or "").strip():
+        item = add_open(str(data["tekst"]), str(data.get("wie") or ""), str(data.get("soort") or "wacht"))
+        await msg.reply_text(f"🧵 Open eindje genoteerd: {open_line(item)}\n(Alles zien: /open)")
+    elif action == "afhandelen":
+        try:
+            numbers = [int(n) for n in data.get("nummers") or []]
+        except (ValueError, TypeError):
+            numbers = []
+        done = close_open(numbers)
+        if not done:
+            return False
+        await msg.reply_text("✅ Afgehandeld: " + ", ".join(x["tekst"] for x in done)
+                             + f"\nNog {len(open_items())} open. (/open)")
+    else:
+        return False
+    return True
+
+
 # ---------- Chief of Staff: je dag op een rij ----------
 
 DAYPLAN_PROMPT = (
@@ -2406,6 +2538,7 @@ DAYPLAN_PROMPT = (
     "herinneringen en recente notities. Schrijf in het Nederlands, als platte tekst zonder Markdown, "
     "maximaal vier korte regels die beginnen met '• ': wat vandaag het belangrijkst is, welke taak "
     "goed past in een gat tussen afspraken, en of er iets botst of vergeten dreigt te worden. "
+    "Staat een open eindje al lang open, stel dan concreet voor om na te bellen of te mailen. "
     "Wees concreet en kort. Gebruik alleen de gegevens die je krijgt en verzin niets. "
     "Is er bijna niets, zeg dat dan in een regel."
 )
@@ -2425,6 +2558,10 @@ async def day_overview_data() -> str:
     parts.append("OPEN TAKEN:\n" + ("\n".join(f"- {t}" for t in tasks) or "geen"))
     rems = [r for r in sorted_reminders() if r.get("repeat") or str(r.get("due", ""))[:10] <= (today + timedelta(days=1)).isoformat()]
     parts.append("HERINNERINGEN:\n" + ("\n".join(f"- {describe(r)}: {r['text']}" for r in rems[:10]) or "geen"))
+    opens = open_items()
+    if opens:
+        parts.append("OPEN EINDJES (waar hij op wacht of nog moet afronden):\n"
+                     + "\n".join(f"- {open_line(x)}" for x in opens[:15]))
     notes = load_json(NOTES_FILE)[-5:]
     if notes:
         parts.append("RECENTE NOTITIES:\n" + "\n".join(f"- {n['text']}" for n in notes))
@@ -2746,6 +2883,7 @@ async def api_vandaag(request):
         except Exception as exc:
             log.warning("App: agenda mislukt: %s", exc)
     out["taken"] = load_lists()["taken"]
+    out["open"] = [open_line(x) for x in open_items()]
     soon = (today + timedelta(days=1)).isoformat()
     out["herinneringen"] = [f"{describe(r)}: {r['text']}" for r in sorted_reminders()
                             if not r.get("repeat") and str(r.get("due", ""))[:10] <= soon][:8]
@@ -2843,6 +2981,17 @@ async def api_uitgaven(request):
     })
 
 
+async def api_open(request):
+    if request.method == "POST":
+        body = await request.json()
+        if body.get("actie") == "toevoegen" and str(body.get("tekst") or "").strip():
+            add_open(str(body["tekst"]), str(body.get("wie") or ""), str(body.get("soort") or "wacht"))
+        elif body.get("actie") == "klaar":
+            oid = int(body.get("id"))
+            save_json(OPEN_FILE, [x for x in load_json(OPEN_FILE) if x["id"] != oid])
+    return jres([{"id": x["id"], "tekst": open_line(x), "oud": open_age(x) >= OPEN_OLD_DAYS} for x in open_items()])
+
+
 async def api_bon(request):
     reader = await request.multipart()
     part = await reader.next()
@@ -2926,6 +3075,7 @@ async def start_web(tg_app: Application) -> None:
     webapp.router.add_route("*", "/api/notities", api_notities)
     webapp.router.add_route("*", "/api/uitgaven", api_uitgaven)
     webapp.router.add_post("/api/bon", api_bon)
+    webapp.router.add_route("*", "/api/open", api_open)
     runner = web.AppRunner(webapp, access_log=None)
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", WEB_PORT).start()
@@ -2995,6 +3145,7 @@ nav button.on{color:var(--accent)}
     <div class="card"><h2>Weer</h2><div id="weer" class="muted">Laden…</div></div>
     <div class="card"><h2>🧭 Je dag</h2><div id="dagplan" class="muted"><span class="spin"></span> even denken…</div></div>
     <div class="card"><h2>📆 Afspraken</h2><div id="afspraken"></div></div>
+    <div class="card"><h2>🧵 Open eindjes</h2><div id="openv"></div></div>
     <div class="card"><h2>⏰ Herinneringen</h2><div id="herinneringen"></div></div>
     <div class="card"><h2>📰 Briefje</h2><div id="brief" class="brief muted">Het volledige briefje met nieuws.</div>
       <div class="add"><button class="ghost" id="briefbtn">Briefje laden</button></div></div>
@@ -3014,8 +3165,11 @@ nav button.on{color:var(--accent)}
   </section>
 
   <section class="view" id="v-meer">
-    <div class="seg"><button class="on" data-m="notities">📝 Notities</button><button data-m="uitgaven">💶 Uitgaven</button></div>
-    <div id="m-notities">
+    <div class="seg"><button class="on" data-m="open">🧵 Open</button><button data-m="notities">📝 Notities</button><button data-m="uitgaven">💶 Uitgaven</button></div>
+    <div id="m-open">
+      <div class="card"><div class="add" style="margin-top:0"><input type="text" id="openin" placeholder="waar wacht je op?"><button id="openbtn">+</button></div><div id="opens" style="margin-top:8px"></div></div>
+    </div>
+    <div id="m-notities" style="display:none">
       <div class="card"><div class="add" style="margin-top:0"><input type="text" id="notein" placeholder="iets onthouden…"><button id="notebtn">+</button></div><div id="notes" style="margin-top:8px"></div></div>
     </div>
     <div id="m-uitgaven" style="display:none">
@@ -3065,6 +3219,7 @@ async function loadVandaag(){
     rows($("#weer"),d.weer,"–",t=>el("div","",t));
     rows($("#afspraken"),d.afspraken,d.agenda_aan?"Niets gepland vandaag en morgen.":"Google Agenda niet gekoppeld.",t=>row(t));
     rows($("#herinneringen"),d.herinneringen,"Geen herinneringen vandaag of morgen.",t=>row(t));
+    rows($("#openv"),d.open,"Alles afgehandeld.",t=>row(t));
   }catch(e){$("#weer").textContent="Kon niet laden ("+e.message+")."}
   try{const p=await api("/api/dagplan",{});$("#dagplan").classList.remove("muted");$("#dagplan").style.whiteSpace="pre-wrap";$("#dagplan").textContent=p.tekst||"Geen bijzonderheden."}
   catch(e){$("#dagplan").textContent="Lukte nu niet."}
@@ -3102,10 +3257,15 @@ async function addLijst(){const t=$("#lijstin").value.trim();if(!t)return;$("#li
 $("#lijstbtn").onclick=addLijst;$("#lijstin").onkeydown=e=>{if(e.key==="Enter")addLijst()};
 
 // meer: notities en uitgaven
-let meer="notities";
+let meer="open";
 document.querySelectorAll("[data-m]").forEach(b=>b.onclick=()=>{meer=b.dataset.m;document.querySelectorAll("[data-m]").forEach(x=>x.classList.toggle("on",x===b));
-  $("#m-notities").style.display=meer==="notities"?"":"none";$("#m-uitgaven").style.display=meer==="uitgaven"?"":"none";loadMeer()});
-function loadMeer(){meer==="notities"?loadNotes():loadUitgaven()}
+  ["open","notities","uitgaven"].forEach(m=>$("#m-"+m).style.display=meer===m?"":"none");loadMeer()});
+function loadMeer(){meer==="open"?loadOpen():meer==="notities"?loadNotes():loadUitgaven()}
+function drawOpen(list){rows($("#opens"),list,"Alles afgehandeld. 🎉",o=>{const c=el("button","chk");c.title="afgehandeld";
+  c.onclick=async()=>drawOpen(await api("/api/open",{actie:"klaar",id:o.id}));return row(o.tekst,c)})}
+async function loadOpen(){try{drawOpen(await api("/api/open"))}catch(e){$("#opens").textContent="Kon niet laden."}}
+async function addOpen(){const t=$("#openin").value.trim();if(!t)return;$("#openin").value="";drawOpen(await api("/api/open",{actie:"toevoegen",tekst:t}))}
+$("#openbtn").onclick=addOpen;$("#openin").onkeydown=e=>{if(e.key==="Enter")addOpen()};
 function drawNotes(list){rows($("#notes"),list,"Nog geen notities.",n=>{const x=el("button","x","✕");
   x.onclick=async()=>{if(confirm("Notitie verwijderen?"))drawNotes(await api("/api/notities",{actie:"weg",id:n.id}))};
   const r=row(n.text+"  ·  "+n.datum);r.append(x);return r})}
@@ -3268,6 +3428,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
 
     for hint, handler in (
         (DELETE_HINT, handle_delete_text),
+        (OPEN_HINT, handle_open_text),
         (GCAL_HINT, handle_gcal_text),
         (LIST_HINT, handle_list_text),
     ):
@@ -3520,6 +3681,7 @@ def main() -> None:
     app.add_handler(CommandHandler("taken", cmd_taken, filters=private))
     app.add_handler(CommandHandler("notities", cmd_notities, filters=private))
     app.add_handler(CommandHandler("dag", cmd_dag, filters=private))
+    app.add_handler(CommandHandler("open", cmd_open, filters=private))
     app.add_handler(CommandHandler("luister", cmd_luister, filters=private))
     app.add_handler(CommandHandler("uitgaven", cmd_uitgaven, filters=private))
     app.add_handler(MessageHandler(private & audio, on_voice))
