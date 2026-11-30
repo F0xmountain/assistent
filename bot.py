@@ -119,6 +119,8 @@ DEFAULT_FINANCE_FEEDS = [
     "https://fd.nl/?rss",
     "https://www.economist.com/finance-and-economics/rss.xml",
     "https://www.fxstreet.com/rss/news",
+    "https://seekingalpha.com/market_currents.xml",
+    "https://seekingalpha.com/tag/editors-picks.xml",
     # Primaire bronnen: centrale banken en statistiek
     "https://www.dnb.nl/en/rss/16451/6882",
     "https://www.ecb.europa.eu/rss/press.html",
@@ -160,6 +162,7 @@ SOURCE_NAMES = {
     "economist.com": "The Economist",
     "nasdaq.com": "Nasdaq",
     "fxstreet.com": "FXStreet",
+    "seekingalpha.com": "Seeking Alpha",
     "aireport.nl": "AI Report",
     "raw.githubusercontent.com": "Anthropic",
     "openai.com": "OpenAI",
