@@ -82,6 +82,7 @@ REMINDERS_FILE = DATA_DIR / "herinneringen.json"
 ARCHIVE_FILE = DATA_DIR / "nieuwsarchief.json"
 LISTS_FILE = DATA_DIR / "lijsten.json"
 NOTES_FILE = DATA_DIR / "notities.json"
+EXPENSES_FILE = DATA_DIR / "uitgaven.json"
 TZ = ZoneInfo("Europe/Amsterdam")
 NEW_YORK = ZoneInfo("America/New_York")
 ARCHIVE_DAYS = 8          # zo lang blijven berichten in het archief
@@ -299,6 +300,9 @@ HELP_TEXT = (
     "/boodschappen af 2: afstrepen, /boodschappen leeg\n\n"
     "Notities: 'onthoud dat mijn fietsslot 4821 is'\n"
     "/notities, /notities zoek fiets, /notities weg 2\n\n"
+    "Bonnetje: stuur een foto, /uitgaven toont deze maand\n"
+    "Lang spraakbericht of 'actiepunten': taken komen op /taken\n"
+    "/dag: je dag op een rij, /luister: briefje als spraakbericht\n\n"
     "/briefje: briefje nu\n"
     "/week: weekoverzicht nu\n"
     "/agenda: cijfers en rentebesluiten komende week\n"
@@ -315,7 +319,10 @@ BOT_COMMANDS = [
     ("weer", "Weer: komend uur en per dagdeel"),
     ("week", "Financieel weekoverzicht"),
     ("agenda", "Cijfers en rentebesluiten komende week"),
+    ("dag", "Je dag op een rij"),
+    ("luister", "Briefje als spraakbericht"),
     ("afspraken", "Jouw Google Agenda, komende 14 dagen"),
+    ("uitgaven", "Uitgaven deze maand"),
     ("boodschappen", "Boodschappenlijst"),
     ("taken", "Takenlijst"),
     ("notities", "Bewaarde notities"),
@@ -382,6 +389,9 @@ LONGITUDE = float(CONFIG.get("LONGITUDE") or 4.90)
 FRED_API_KEY = (CONFIG.get("FRED_API_KEY") or "").strip()
 TEMP_ALERT = float(CONFIG.get("TEMP_ALERT") or 85)
 DISK_ALERT = float(CONFIG.get("DISK_ALERT") or 90)
+SPOKEN_BRIEF = (CONFIG.get("SPOKEN_BRIEF") or "aan").strip().lower() not in ("uit", "nee", "off")
+TTS_SETTING = (CONFIG.get("TTS_MODEL") or "auto").strip()
+TTS_VOICE = (CONFIG.get("TTS_VOICE") or "Kore").strip()
 GCAL_ID = (CONFIG.get("GOOGLE_CALENDAR_ID") or "").strip()
 GCAL_KEY_FILE = Path(CONFIG.get("GOOGLE_KEY_FILE") or "/etc/assistent/google-agenda.json")
 
@@ -1233,6 +1243,9 @@ async def build_brief() -> str:
                 blocks.append("📆 <b>Jouw afspraken</b>\n" + esc("\n".join(gcal_line(e, today) for e in mine)))
         except Exception as exc:
             log.warning("Google Agenda voor briefje mislukt: %s", exc)
+    plan = await build_day_plan()
+    if plan:
+        blocks.append("🧭 <b>Je dag</b>\n" + esc(plan))
     open_tasks = load_lists()["taken"]
     if open_tasks:
         blocks.append("✅ <b>Open taken</b>\n" + esc("\n".join(f"• {t}" for t in open_tasks[:8])))
@@ -1264,7 +1277,10 @@ async def build_brief() -> str:
 
 
 async def morning_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    await send_html(context.bot, ALLOWED_USER_ID, await build_brief())
+    brief = await build_brief()
+    await send_html(context.bot, ALLOWED_USER_ID, brief)
+    if SPOKEN_BRIEF:
+        await send_spoken(context.bot, ALLOWED_USER_ID, brief)
 
 
 async def cmd_briefje(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2243,6 +2259,275 @@ async def handle_gcal_text(msg, text: str) -> bool:
     return True
 
 
+# ---------- Chief of Staff: je dag op een rij ----------
+
+DAYPLAN_PROMPT = (
+    "Je bent de chief of staff van je eigenaar. Je krijgt zijn afspraken, open taken, "
+    "herinneringen en recente notities. Schrijf in het Nederlands, als platte tekst zonder Markdown, "
+    "maximaal vier korte regels die beginnen met '• ': wat vandaag het belangrijkst is, welke taak "
+    "goed past in een gat tussen afspraken, en of er iets botst of vergeten dreigt te worden. "
+    "Wees concreet en kort. Gebruik alleen de gegevens die je krijgt en verzin niets. "
+    "Is er bijna niets, zeg dat dan in een regel."
+)
+
+
+async def day_overview_data() -> str:
+    now = datetime.now(TZ)
+    today = now.date()
+    parts = []
+    if gcal_enabled():
+        try:
+            events = await gcal_events(now, datetime.combine(today + timedelta(days=1), dtime.max, TZ))
+            parts.append("AFSPRAKEN:\n" + ("\n".join(gcal_line(e, today) for e in events) or "geen"))
+        except Exception as exc:
+            log.warning("Google Agenda voor dagoverzicht mislukt: %s", exc)
+    tasks = load_lists()["taken"]
+    parts.append("OPEN TAKEN:\n" + ("\n".join(f"- {t}" for t in tasks) or "geen"))
+    rems = [r for r in sorted_reminders() if r.get("repeat") or str(r.get("due", ""))[:10] <= (today + timedelta(days=1)).isoformat()]
+    parts.append("HERINNERINGEN:\n" + ("\n".join(f"- {describe(r)}: {r['text']}" for r in rems[:10]) or "geen"))
+    notes = load_json(NOTES_FILE)[-5:]
+    if notes:
+        parts.append("RECENTE NOTITIES:\n" + "\n".join(f"- {n['text']}" for n in notes))
+    return f"NU: {fmt(now)}\n\n" + "\n\n".join(parts)
+
+
+async def build_day_plan() -> str:
+    """Korte focus voor vandaag; lege tekst als het niet lukt."""
+    try:
+        response = await generate(await day_overview_data(), DAYPLAN_PROMPT)
+        return (response.text or "").strip()
+    except Exception as exc:
+        log.warning("Dagoverzicht mislukt: %s", exc)
+        return ""
+
+
+async def cmd_dag(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await guard(update):
+        return
+    msg = update.effective_message
+    await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
+    plan = await build_day_plan()
+    await reply_long(msg, "🧭 Je dag\n" + (plan or "Dat lukte nu niet. Probeer het zo nog eens."))
+
+
+# ---------- Gesproken briefje ----------
+
+SPOKEN_PROMPT = (
+    "Maak van dit briefje een gesproken versie van hooguit twee minuten, in natuurlijk Nederlands, "
+    "zoals een persoonlijke assistent het 's ochtends voorleest. Begin met een korte groet, dan het weer, "
+    "dan de afspraken en de focus voor vandaag, dan de drie belangrijkste nieuwsberichten. "
+    "Geen opsommingstekens, emoji, links of bronnamen tussen haakjes. Alleen de tekst om voor te lezen."
+)
+_tts_model = None
+
+
+async def tts_model() -> str:
+    """Zoek het nieuwste Gemini-model dat spraak kan maken."""
+    global _tts_model
+    if _tts_model is not None:
+        return _tts_model
+    if TTS_SETTING.lower() not in ("", "auto"):
+        _tts_model = TTS_SETTING
+        return _tts_model
+    names = []
+    try:
+        async for model in await gemini.aio.models.list():
+            name = (model.name or "").removeprefix("models/")
+            if "tts" in name and "flash" in name:
+                names.append(name)
+    except Exception as exc:
+        log.warning("Spraakmodel zoeken mislukt: %s", exc)
+    _tts_model = sorted(names, reverse=True)[0] if names else ""
+    log.info("Spraakmodel: %s", _tts_model or "geen")
+    return _tts_model
+
+
+async def pcm_to_ogg(pcm: bytes) -> bytes:
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-loglevel", "error", "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "pipe:0",
+        "-c:a", "libopus", "-b:a", "32k", "-f", "ogg", "pipe:1",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await proc.communicate(pcm)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg: {err.decode(errors='ignore')[:200]}")
+    return out
+
+
+async def speak(text: str) -> bytes:
+    model = await tts_model()
+    if not model:
+        raise RuntimeError("geen spraakmodel beschikbaar")
+    config = types.GenerateContentConfig(
+        response_modalities=["AUDIO"],
+        speech_config=types.SpeechConfig(
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=TTS_VOICE)
+            )
+        ),
+    )
+    track("verzoek")
+    response = await gemini.aio.models.generate_content(model=model, contents=text, config=config)
+    track("gelukt")
+    pcm = response.candidates[0].content.parts[0].inline_data.data
+    return await pcm_to_ogg(pcm)
+
+
+async def send_spoken(bot, chat_id: int, brief_html: str) -> None:
+    if not shutil.which("ffmpeg"):
+        log.warning("Gesproken briefje overgeslagen: ffmpeg ontbreekt.")
+        return
+    try:
+        response = await generate(strip_tags(brief_html.replace("\n", " \n ")), SPOKEN_PROMPT)
+        script = (response.text or "").strip()
+        if not script:
+            return
+        audio = await speak(script)
+        await bot.send_voice(chat_id=chat_id, voice=audio, caption="🎧 Je briefje om te luisteren")
+    except Exception as exc:
+        log.warning("Gesproken briefje mislukt: %s", exc)
+
+
+async def cmd_luister(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await guard(update):
+        return
+    msg = update.effective_message
+    if not shutil.which("ffmpeg"):
+        await msg.reply_text("Voor spraak moet ffmpeg op de laptop staan: sudo apt install ffmpeg")
+        return
+    await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.RECORD_VOICE)
+    await send_spoken(context.bot, msg.chat_id, await build_brief())
+
+
+# ---------- Spraakbericht naar actiepunten ----------
+
+ACTION_HINT = re.compile(
+    r"\b(actiepunt\w*|actie-punt\w*|to-?do'?s?|moet (ik|nog|we)|niet vergeten|afgesproken|"
+    r"volgende stappen|ik ga\b.*\b(regelen|doen|maken|bellen|mailen|sturen))",
+    re.IGNORECASE,
+)
+ACTION_PROMPT = (
+    "Je krijgt de uitgeschreven tekst van een spraakbericht, bijvoorbeeld na een gesprek of "
+    "brainstorm. Haal er de concrete actiepunten voor de spreker uit: dingen die hij zelf moet doen. "
+    "Geef alleen JSON terug: {\"taken\": [\"korte taak met werkwoord\", ...]}. Maximaal acht. "
+    "Is het een gewone vraag of opdracht aan de assistent, of zijn er geen actiepunten, "
+    "geef dan een lege lijst."
+)
+
+
+async def handle_action_items(msg, transcript: str, seconds: int) -> bool:
+    """Lang spraakbericht of 'actiepunten': zet taken op de takenlijst."""
+    if seconds < 40 and not ACTION_HINT.search(transcript):
+        return False
+    response = await generate(transcript, ACTION_PROMPT, json_output=True)
+    try:
+        tasks = [str(t) for t in json.loads(response.text or "{}").get("taken") or [] if str(t).strip()]
+    except ValueError:
+        return False
+    if not tasks:
+        return False
+    added = add_items("taken", tasks[:8])
+    if not added:
+        return False
+    await msg.reply_text(
+        "Actiepunten op je takenlijst gezet:\n" + "\n".join(f"• {t}" for t in added)
+        + "\n\n(Klopt iets niet? /taken af 2)"
+    )
+    return True
+
+
+# ---------- Bonnetjes en uitgaven ----------
+
+RECEIPT_PROMPT = (
+    "Bekijk de afbeelding. Is het een kassabon, bonnetje of factuur van een aankoop? "
+    "Geef alleen JSON terug met: 'is_bon' (true of false); 'winkel'; 'datum' (JJJJ-MM-DD, of leeg); "
+    "'bedrag' (het totaal als getal met punt, bijvoorbeeld 12.40); 'categorie' (een van: "
+    "boodschappen, horeca, vervoer, huishouden, kleding, gezondheid, vrije tijd, abonnementen, overig). "
+    "Weet je het totaal niet zeker, zet is_bon dan op false."
+)
+RECEIPT_WORDS = re.compile(r"\b(bon\w*|kassabon|factuur|uitgave\w*|bonnetje)\b", re.IGNORECASE)
+
+
+def money(value: float) -> str:
+    return "€ " + f"{value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def month_total(expenses: list[dict], month: str) -> float:
+    return sum(e["bedrag"] for e in expenses if e["datum"].startswith(month))
+
+
+async def try_receipt(msg, image: bytes, mime: str) -> bool:
+    content = types.Content(role="user", parts=[
+        types.Part.from_bytes(data=image, mime_type=mime),
+        types.Part(text="Is dit een bon? Geef de JSON."),
+    ])
+    response = await generate([content], RECEIPT_PROMPT, json_output=True)
+    try:
+        data = json.loads(response.text or "{}")
+        if not data.get("is_bon"):
+            return False
+        amount = round(float(data.get("bedrag")), 2)
+        if not (0 < amount < 100_000):
+            return False
+        day = str(data.get("datum") or "")[:10]
+        try:
+            date.fromisoformat(day)
+        except ValueError:
+            day = datetime.now(TZ).date().isoformat()
+    except (ValueError, TypeError):
+        return False
+    expenses = load_json(EXPENSES_FILE)
+    e = {
+        "id": max((x["id"] for x in expenses), default=0) + 1,
+        "datum": day,
+        "winkel": str(data.get("winkel") or "onbekend").strip()[:60],
+        "bedrag": amount,
+        "categorie": str(data.get("categorie") or "overig").strip()[:30],
+    }
+    expenses.append(e)
+    save_json(EXPENSES_FILE, expenses)
+    total = month_total(expenses, day[:7])
+    await msg.reply_text(
+        f"💶 Bon opgeslagen: {money(amount)} bij {e['winkel']} ({e['categorie']}), {short_date(day)}.\n"
+        f"Totaal deze maand: {money(total)}\n(Fout? /uitgaven weg {len(expenses)})"
+    )
+    return True
+
+
+async def cmd_uitgaven(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await guard(update):
+        return
+    msg = update.effective_message
+    args = context.args or []
+    expenses = load_json(EXPENSES_FILE)
+    if args and args[0].lower() in ("weg", "verwijder"):
+        try:
+            e = expenses[int(args[1]) - 1]
+        except (IndexError, ValueError):
+            await msg.reply_text("Gebruik: /uitgaven weg 3 (nummer uit /uitgaven alles)")
+            return
+        save_json(EXPENSES_FILE, [x for x in expenses if x["id"] != e["id"]])
+        await msg.reply_text(f"Verwijderd: {money(e['bedrag'])} bij {e['winkel']}")
+        return
+    if not expenses:
+        await msg.reply_text("Nog geen uitgaven. Stuur een foto van een bonnetje.")
+        return
+    if args and args[0].lower() == "alles":
+        lines = [f"{i}. {short_date(e['datum'])} {money(e['bedrag'])} {e['winkel']} ({e['categorie']})"
+                 for i, e in enumerate(expenses, start=1)]
+        await reply_long(msg, "\n".join(lines[-60:]))
+        return
+    month = datetime.now(TZ).strftime("%Y-%m")
+    this = [e for e in expenses if e["datum"].startswith(month)]
+    per_cat = defaultdict(float)
+    for e in this:
+        per_cat[e["categorie"]] += e["bedrag"]
+    lines = [f"💶 Uitgaven deze maand: {money(sum(per_cat.values()))}"]
+    lines += [f"• {cat}: {money(v)}" for cat, v in sorted(per_cat.items(), key=lambda t: -t[1])]
+    lines += ["", "Alle bonnen met nummers: /uitgaven alles"]
+    await msg.reply_text("\n".join(lines))
+
+
 # ---------- Links samenvatten ----------
 
 async def is_public_host(host: str) -> bool:
@@ -2436,6 +2721,11 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text("Ik kon er niets van verstaan.")
         return
     await msg.reply_text(f"🎙️ {transcript}")
+    try:
+        if await handle_action_items(msg, transcript, media.duration or 0):
+            return
+    except Exception as exc:
+        log.error("Actiepunten halen mislukt: %s", exc)
     await handle_text(update, context, transcript)
 
 
@@ -2451,10 +2741,17 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text("Die afbeelding is te groot; maximaal 10 MB.")
         return
     await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
-    question = (msg.caption or "").strip() or PHOTO_DEFAULT_QUESTION
+    caption = (msg.caption or "").strip()
+    question = caption or PHOTO_DEFAULT_QUESTION
     try:
         tg_file = await media.get_file()
         image = bytes(await tg_file.download_as_bytearray())
+        if not caption or RECEIPT_WORDS.search(caption):
+            try:
+                if await try_receipt(msg, image, mime):
+                    return
+            except Exception as exc:
+                log.warning("Bon herkennen mislukt: %s", exc)
         content = types.Content(role="user", parts=[
             types.Part.from_bytes(data=image, mime_type=mime),
             types.Part(text=question),
@@ -2603,6 +2900,9 @@ def main() -> None:
     app.add_handler(CommandHandler("boodschappen", cmd_boodschappen, filters=private))
     app.add_handler(CommandHandler("taken", cmd_taken, filters=private))
     app.add_handler(CommandHandler("notities", cmd_notities, filters=private))
+    app.add_handler(CommandHandler("dag", cmd_dag, filters=private))
+    app.add_handler(CommandHandler("luister", cmd_luister, filters=private))
+    app.add_handler(CommandHandler("uitgaven", cmd_uitgaven, filters=private))
     app.add_handler(MessageHandler(private & audio, on_voice))
     app.add_handler(MessageHandler(private & images, on_photo))
     app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, on_text))
