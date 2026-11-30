@@ -183,7 +183,9 @@ SYSTEM_PROMPT = (
     "Wees kort en to the point. Gebruik geen tabellen of zware opmaak. "
     "Je kunt zelf geen acties uitvoeren en geen websites bezoeken. "
     "De bot zet zelf herinneringen, afspraken in de Google Agenda, boodschappen, taken en "
-    "notities als de gebruiker daar in gewone taal om vraagt, "
+    "notities als de gebruiker daar in gewone taal om vraagt, en kan afspraken verwijderen "
+    "('verwijder de tandarts uit mijn agenda'). Lukt iets niet, verwijs dan naar de commando's: "
+    "/afspraken weg 2, /boodschappen af 2, /taken af 2, /notities weg 2, /verwijder 2 (herinnering). "
     "en vat links en foto's samen als de gebruiker die stuurt. "
     "Als je iets niet zeker weet, zeg dat eerlijk."
 )
@@ -1996,8 +1998,8 @@ GCAL_HINT = re.compile(r"\b(agenda|afspraak|afspraken|kalender|inplannen|plan\w*
 GCAL_PROMPT = (
     "Je zet een bericht over een persoonlijke agenda om naar JSON. Huidige datum en tijd in "
     "Amsterdam: {now}. Geef alleen JSON terug met deze velden: "
-    "'actie' ('toevoegen', 'tonen' of 'geen'); "
-    "'titel' (korte titel van de afspraak); "
+    "'actie' ('toevoegen', 'tonen', 'verwijderen' of 'geen'); "
+    "'titel' (korte titel van de afspraak; bij verwijderen: een zoekwoord uit de titel); "
     "'hele_dag' (true als er geen tijd genoemd is); "
     "'start' (ISO 8601 met tijdzone, bijvoorbeeld 2026-12-01T14:00:00+01:00; bij hele_dag alleen de datum); "
     "'duur_minuten' (getal, 60 als het niet genoemd is); "
@@ -2007,6 +2009,60 @@ GCAL_PROMPT = (
     "agenda, zet actie dan op 'geen'."
 )
 _gcal_creds = None
+DELETE_HINT = re.compile(
+    r"\b(verwijder\w*|wis|schrap\w*|annuleer\w*|weghalen|weggooien|haal\b.*\bweg|gooi\b.*\bweg|mag weg|kan weg)\b",
+    re.IGNORECASE,
+)
+DELETE_PROMPT = (
+    "Je krijgt een genummerde lijst afspraken die de bot net liet zien, en een bericht van de "
+    "gebruiker. Welke afspraken wil de gebruiker verwijderen? Woorden als 'die', 'deze' of 'het' "
+    "slaan op de lijst; staat er maar een afspraak in, dan is dat die. Geef alleen JSON terug: "
+    "{{\"nummers\": [...]}}. Is het onduidelijk, geef dan een lege lijst.\n\nLIJST:\n{lijst}"
+)
+CONTEXT_MINUTES = 15
+last_shown: dict = {}   # laatst getoonde afspraken, zodat 'verwijder die' werkt
+
+
+def remember_shown(events: list[dict]) -> None:
+    last_shown.update(items=list(events), at=time.monotonic())
+
+
+def recent_shown() -> list[dict]:
+    if time.monotonic() - last_shown.get("at", -1e9) > CONTEXT_MINUTES * 60:
+        return []
+    return last_shown.get("items") or []
+
+
+async def gcal_delete(msg, events: list[dict]) -> None:
+    today = datetime.now(TZ).date()
+    for ev in events:
+        await gcal_request("DELETE", f"/events/{ev['id']}")
+    last_shown.clear()
+    lines = "\n".join(gcal_line(ev, today) for ev in events)
+    await msg.reply_text(f"Verwijderd uit je agenda:\n{lines}\n(Per ongeluk? Hij staat 30 dagen in de prullenbak van Google Agenda.)")
+
+
+async def handle_delete_text(msg, text: str) -> bool:
+    """'Verwijder die' na een getoonde afspraak. True als het afgehandeld is."""
+    shown = recent_shown()
+    if not shown or not gcal_enabled():
+        return False
+    today = datetime.now(TZ).date()
+    lijst = "\n".join(f"{i}. {gcal_line(ev, today)}" for i, ev in enumerate(shown, start=1))
+    response = await generate(text, DELETE_PROMPT.format(lijst=lijst), json_output=True)
+    try:
+        numbers = {int(n) for n in json.loads(response.text or "{}").get("nummers") or []}
+    except (ValueError, TypeError):
+        return False
+    chosen = [shown[n - 1] for n in sorted(numbers) if 1 <= n <= len(shown)]
+    if not chosen:
+        return False
+    try:
+        await gcal_delete(msg, chosen)
+    except Exception as exc:
+        log.error("Google Agenda verwijderen mislukt: %s", exc)
+        await msg.reply_text("Google Agenda gaf een fout. Kijk in het logboek.")
+    return True
 
 
 def gcal_enabled() -> bool:
@@ -2094,6 +2150,7 @@ GCAL_OFF_TEXT = (
 async def show_gcal(msg, days: int = 14) -> None:
     events = await gcal_upcoming(days)
     today = datetime.now(TZ).date()
+    remember_shown(events)
     numbered = [f"{i}. {gcal_line(ev, today)}" for i, ev in enumerate(events, start=1)]
     text = "📆 Afspraken komende %d dagen\n" % days + ("\n".join(numbered) or "Niets gepland.")
     await reply_long(msg, text)
@@ -2135,7 +2192,7 @@ async def handle_gcal_text(msg, text: str) -> bool:
     except ValueError:
         return False
     action = data.get("actie")
-    if action not in ("toevoegen", "tonen"):
+    if action not in ("toevoegen", "tonen", "verwijderen"):
         return False
     if not gcal_enabled():
         await msg.reply_text(GCAL_OFF_TEXT)
@@ -2143,6 +2200,19 @@ async def handle_gcal_text(msg, text: str) -> bool:
     try:
         if action == "tonen":
             await show_gcal(msg, max(1, min(int(data.get("dagen") or 7), 60)))
+            return True
+        if action == "verwijderen":
+            word = str(data.get("titel") or "").strip().lower()
+            events = await gcal_upcoming(60)
+            hits = [ev for ev in events if word and word in (ev.get("summary") or "").lower()]
+            if len(hits) == 1:
+                await gcal_delete(msg, hits)
+            elif hits:
+                remember_shown(hits)
+                lines = "\n".join(f"{i}. {gcal_line(ev, now.date())}" for i, ev in enumerate(hits, start=1))
+                await msg.reply_text(f"Ik vond er meer. Welke moet weg?\n{lines}")
+            else:
+                await msg.reply_text("Die afspraak vond ik niet in de komende 60 dagen. Bekijk /afspraken.")
             return True
         title = str(data.get("titel") or "").strip()
         raw = str(data.get("start") or "")
@@ -2160,6 +2230,7 @@ async def handle_gcal_text(msg, text: str) -> bool:
             return True
         minutes = max(5, min(int(data.get("duur_minuten") or 60), 24 * 60))
         ev = await gcal_add(title, start, all_day, minutes, str(data.get("locatie") or ""))
+        remember_shown([ev])
         await msg.reply_text(
             "In je Google Agenda gezet:\n" + gcal_line(ev, now.date())
             + "\n(Klopt het niet? /afspraken toont nummers, /afspraken weg 1 verwijdert.)"
@@ -2296,7 +2367,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
         await msg.reply_text(f"Genoteerd: {n['text']}\n(Alles zien: /notities)")
         return
 
-    for hint, handler in ((GCAL_HINT, handle_gcal_text), (LIST_HINT, handle_list_text)):
+    for hint, handler in (
+        (DELETE_HINT, handle_delete_text),
+        (GCAL_HINT, handle_gcal_text),
+        (LIST_HINT, handle_list_text),
+    ):
         if hint.search(text):
             try:
                 if await handler(msg, text):
