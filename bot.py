@@ -386,6 +386,7 @@ GCAL_KEY_FILE = Path(CONFIG.get("GOOGLE_KEY_FILE") or "/etc/assistent/google-age
 gemini = genai.Client(api_key=GEMINI_API_KEY)
 history = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
 last_alert: dict[str, datetime] = {}
+main_busy_until = 0.0   # tot dit moment slaan we het overbelaste hoofdmodel over
 gemini_events: deque = deque(maxlen=2000)  # (tijdstip, soort) voor /gebruik
 
 
@@ -417,38 +418,57 @@ def short_reason(exc: Exception) -> str:
     return "onbekende fout, zie logboek"
 
 
+async def _call(model: str, contents, config):
+    response = await gemini.aio.models.generate_content(model=model, contents=contents, config=config)
+    track("gelukt")
+    return response
+
+
 async def generate(contents, system: str, json_output: bool = False):
-    """Vraag aan Gemini, met herkansingen en zo nodig een reservemodel."""
+    """Vraag aan Gemini, met herkansingen en zo nodig een reservemodel.
+
+    Snel waar het kan: korte omzettingen naar JSON (lijst, agenda, herinnering)
+    gaan eerst naar het lichte reservemodel. En was het hoofdmodel de afgelopen
+    10 minuten overbelast, dan beginnen we meteen bij het reservemodel in plaats
+    van eerst een minuut te wachten.
+    """
+    global main_busy_until
     config = gen_config(system, json_output)
-    last_exc = None
     track("verzoek")
+    busy = time.monotonic() < main_busy_until
+    if fallback_model and (json_output or busy):
+        try:
+            response = await _call(fallback_model, contents, config)
+            track("reserve")
+            return response
+        except Exception as exc:
+            track(error_kind(exc))
+            log.warning("Reservemodel lukte niet, probeer hoofdmodel: %s", short_reason(exc))
+
+    last_exc = None
     for delay in (0, 5, 20):
         if delay:
             await asyncio.sleep(delay)
         try:
-            response = await gemini.aio.models.generate_content(
-                model=GEMINI_MODEL, contents=contents, config=config
-            )
-            track("gelukt")
-            return response
+            return await _call(GEMINI_MODEL, contents, config)
         except Exception as exc:
             last_exc = exc
             track(error_kind(exc))
             if not is_retryable(exc):
                 raise
-            log.warning("Gemini tijdelijk niet beschikbaar, nieuwe poging: %s", exc)
-    if fallback_model:
+            main_busy_until = time.monotonic() + 600
+            log.warning("Gemini tijdelijk niet beschikbaar: %s", short_reason(exc))
+            if fallback_model and not (json_output or busy):
+                break   # meteen naar het reservemodel, niet eerst wachten
+    if fallback_model and not (json_output or busy):
         log.warning("Hoofdmodel onbereikbaar, probeer reservemodel %s.", fallback_model)
         try:
-            response = await gemini.aio.models.generate_content(
-                model=fallback_model, contents=contents, config=config
-            )
+            response = await _call(fallback_model, contents, config)
         except Exception as exc:
             track(error_kind(exc))
             track("mislukt")
             raise
         track("reserve")
-        track("gelukt")
         return response
     track("mislukt")
     raise last_exc
