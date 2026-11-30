@@ -430,6 +430,8 @@ BREAKING = (CONFIG.get("BREAKING") or "aan").strip().lower() not in ("uit", "nee
 SPOKEN_BRIEF = (CONFIG.get("SPOKEN_BRIEF") or "aan").strip().lower() not in ("uit", "nee", "off")
 TTS_SETTING = (CONFIG.get("TTS_MODEL") or "auto").strip()
 TTS_VOICE = (CONFIG.get("TTS_VOICE") or "Kore").strip()
+WEB_PORT = int(CONFIG.get("WEB_PORT") or 8765)        # 0 = eigen app uit
+WEB_USERS = {u.strip().lower() for u in (CONFIG.get("WEB_USERS") or "").split(",") if u.strip()}
 GCAL_ID = (CONFIG.get("GOOGLE_CALENDAR_ID") or "").strip()
 GCAL_KEY_FILE = Path(CONFIG.get("GOOGLE_KEY_FILE") or "/etc/assistent/google-agenda.json")
 
@@ -2667,6 +2669,468 @@ async def cmd_uitgaven(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await msg.reply_text("\n".join(lines))
 
 
+# ---------- Eigen app (web-app, alleen via Tailscale) ----------
+# De bot draait een kleine webserver op 127.0.0.1. Alleen `tailscale serve` maakt
+# die bereikbaar, en alleen voor jouw eigen apparaten. Tailscale zet bij elk
+# verzoek de header Tailscale-User-Login; zonder die header weigeren we alles.
+
+try:
+    from aiohttp import web
+except ImportError:      # aiohttp nog niet geïnstalleerd: app staat uit, bot werkt gewoon
+    web = None
+
+_web_app_ref: dict = {}
+
+
+class WebMsg:
+    """Doet zich voor als een Telegram-bericht, zodat de app dezelfde logica gebruikt."""
+
+    def __init__(self) -> None:
+        self.chat_id = ALLOWED_USER_ID
+        self.replies: list[str] = []
+
+    async def reply_text(self, text, **kwargs) -> None:
+        self.replies.append(str(text))
+
+
+async def _noop(*args, **kwargs) -> None:
+    return None
+
+
+def web_context():
+    from types import SimpleNamespace
+    tg_app = _web_app_ref["app"]
+    msg = WebMsg()
+    update = SimpleNamespace(
+        effective_message=msg,
+        effective_user=SimpleNamespace(id=ALLOWED_USER_ID),
+        effective_chat=SimpleNamespace(id=ALLOWED_USER_ID),
+    )
+    context = SimpleNamespace(
+        bot=SimpleNamespace(send_chat_action=_noop),
+        application=tg_app,
+        job_queue=tg_app.job_queue,
+        args=[],
+    )
+    return msg, update, context
+
+
+if web is not None:
+    @web.middleware
+    async def web_guard(request, handler):
+        user = request.headers.get("Tailscale-User-Login", "")
+        if not user or (WEB_USERS and user.lower() not in WEB_USERS):
+            log.warning("App: toegang geweigerd (%s)", user or "geen Tailscale")
+            return web.Response(status=403, text="Geen toegang")
+        return await handler(request)
+
+
+def jres(data, status: int = 200):
+    return web.json_response(data, status=status, dumps=lambda d: json.dumps(d, ensure_ascii=False))
+
+
+async def api_vandaag(request):
+    now = datetime.now(TZ)
+    today = now.date()
+    out = {"groet": greeting(), "datum": fmt(now)[:13], "weer": [], "afspraken": [], "taken": [],
+           "herinneringen": [], "agenda_aan": gcal_enabled()}
+    try:
+        data = await fetch_forecast()
+        out["weer"] = weather_now_lines(data) + weather_daypart_lines(data, False)
+    except Exception as exc:
+        out["weer"] = [f"Weer niet beschikbaar ({type(exc).__name__})"]
+    if gcal_enabled():
+        try:
+            evs = await gcal_events(now, datetime.combine(today + timedelta(days=1), dtime.max, TZ))
+            out["afspraken"] = [gcal_line(e, today) for e in evs]
+        except Exception as exc:
+            log.warning("App: agenda mislukt: %s", exc)
+    out["taken"] = load_lists()["taken"]
+    soon = (today + timedelta(days=1)).isoformat()
+    out["herinneringen"] = [f"{describe(r)}: {r['text']}" for r in sorted_reminders()
+                            if not r.get("repeat") and str(r.get("due", ""))[:10] <= soon][:8]
+    return jres(out)
+
+
+async def api_dagplan(request):
+    return jres({"tekst": await build_day_plan()})
+
+
+async def api_briefje(request):
+    return jres({"html": await build_brief()})
+
+
+async def api_chat(request):
+    body = await request.json()
+    text = str(body.get("tekst") or "").strip()[:2000]
+    if not text:
+        return jres({"antwoorden": []})
+    msg, update, context = web_context()
+    try:
+        await handle_text(update, context, text)
+    except Exception as exc:
+        log.error("App-chat mislukt: %s", exc)
+        msg.replies.append(f"Er ging iets mis ({short_reason(exc)}).")
+    return jres({"antwoorden": msg.replies})
+
+
+async def api_agenda(request):
+    if not gcal_enabled():
+        return jres({"aan": False, "items": []})
+    today = datetime.now(TZ).date()
+    evs = await gcal_upcoming(30)
+    return jres({"aan": True, "items": [{"id": e["id"], "tekst": gcal_line(e, today)} for e in evs]})
+
+
+async def api_agenda_weg(request):
+    body = await request.json()
+    ev_id = str(body.get("id") or "")
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{3,200}", ev_id):
+        return jres({"fout": "ongeldig"}, 400)
+    await gcal_request("DELETE", f"/events/{ev_id}")
+    return jres({"ok": True})
+
+
+async def api_lijsten(request):
+    return jres(load_lists())
+
+
+async def api_lijst_wijzig(request):
+    body = await request.json()
+    name = body.get("lijst")
+    if name not in LIST_NAMES:
+        return jres({"fout": "onbekende lijst"}, 400)
+    if body.get("actie") == "toevoegen":
+        add_items(name, re.split(r"\s*,\s*", str(body.get("tekst") or "")))
+    elif body.get("actie") == "af":
+        remove_items(name, [str(int(body.get("nummer")))])
+    elif body.get("actie") == "leeg":
+        data = load_lists()
+        data[name] = []
+        save_lists(data)
+    return jres(load_lists())
+
+
+async def api_notities(request):
+    if request.method == "POST":
+        body = await request.json()
+        if body.get("actie") == "toevoegen" and str(body.get("tekst") or "").strip():
+            add_note(str(body["tekst"]))
+        elif body.get("actie") == "weg":
+            nid = int(body.get("id"))
+            save_json(NOTES_FILE, [n for n in load_json(NOTES_FILE) if n["id"] != nid])
+    return jres(list(reversed(load_json(NOTES_FILE))))
+
+
+async def api_uitgaven(request):
+    expenses = load_json(EXPENSES_FILE)
+    if request.method == "POST":
+        body = await request.json()
+        if body.get("actie") == "weg":
+            eid = int(body.get("id"))
+            expenses = [e for e in expenses if e["id"] != eid]
+            save_json(EXPENSES_FILE, expenses)
+    month = datetime.now(TZ).strftime("%Y-%m")
+    per_cat = defaultdict(float)
+    for e in expenses:
+        if e["datum"].startswith(month):
+            per_cat[e["categorie"]] += e["bedrag"]
+    return jres({
+        "totaal": money(sum(per_cat.values())),
+        "categorieen": [[c, money(v)] for c, v in sorted(per_cat.items(), key=lambda t: -t[1])],
+        "bonnen": [{"id": e["id"], "tekst": f"{short_date(e['datum'])} · {e['winkel']} · {money(e['bedrag'])}",
+                    "categorie": e["categorie"]} for e in reversed(expenses[-50:])],
+    })
+
+
+async def api_bon(request):
+    reader = await request.multipart()
+    part = await reader.next()
+    if part is None:
+        return jres({"antwoorden": ["Geen foto ontvangen."]})
+    image = await part.read(decode=False)
+    if len(image) > MAX_IMAGE_BYTES:
+        return jres({"antwoorden": ["Die foto is te groot; maximaal 10 MB."]})
+    msg, _, _ = web_context()
+    mime = part.headers.get("Content-Type", "image/jpeg")
+    try:
+        if not await try_receipt(msg, bytes(image), mime):
+            msg.replies.append("Ik zie geen bon op deze foto, of het totaal is niet goed leesbaar.")
+    except Exception as exc:
+        msg.replies.append(f"De foto kon ik niet verwerken ({short_reason(exc)}).")
+    return jres({"antwoorden": msg.replies})
+
+
+async def web_index(request):
+    return web.Response(text=APP_HTML, content_type="text/html", charset="utf-8",
+                        headers={"Cache-Control": "no-store"})
+
+
+async def web_manifest(request):
+    return jres({
+        "name": "Assistent", "short_name": "Assistent", "start_url": "/", "display": "standalone",
+        "background_color": "#0f172a", "theme_color": "#0f172a",
+        "icons": [{"src": "/icon.png", "sizes": "180x180", "type": "image/png"}],
+    })
+
+
+async def web_icon(request):
+    return web.Response(body=app_icon_png(), content_type="image/png",
+                        headers={"Cache-Control": "max-age=86400"})
+
+
+def app_icon_png(size: int = 180) -> bytes:
+    """Eenvoudig icoon zonder extra libraries: donkerblauw met een lichte cirkel."""
+    import struct
+    import zlib
+    rows = []
+    c = size / 2
+    for y in range(size):
+        row = bytearray([0])
+        for x in range(size):
+            d = ((x - c) ** 2 + (y - c) ** 2) ** 0.5
+            if d < size * 0.30:
+                row += bytes((94, 234, 212))     # turquoise
+            elif d < size * 0.36:
+                row += bytes((30, 64, 175))      # blauw
+            else:
+                row += bytes((15, 23, 42))       # donker
+        rows.append(bytes(row))
+    raw = zlib.compress(b"".join(rows), 9)
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", raw) + chunk(b"IEND", b""))
+
+
+async def start_web(tg_app: Application) -> None:
+    if web is None:
+        log.info("App staat uit: aiohttp is niet geïnstalleerd.")
+        return
+    if not WEB_PORT:
+        return
+    _web_app_ref["app"] = tg_app
+    webapp = web.Application(middlewares=[web_guard], client_max_size=MAX_IMAGE_BYTES + 100_000)
+    webapp.router.add_get("/", web_index)
+    webapp.router.add_get("/manifest.json", web_manifest)
+    webapp.router.add_get("/icon.png", web_icon)
+    webapp.router.add_get("/api/vandaag", api_vandaag)
+    webapp.router.add_post("/api/dagplan", api_dagplan)
+    webapp.router.add_post("/api/briefje", api_briefje)
+    webapp.router.add_post("/api/chat", api_chat)
+    webapp.router.add_get("/api/agenda", api_agenda)
+    webapp.router.add_post("/api/agenda/weg", api_agenda_weg)
+    webapp.router.add_get("/api/lijsten", api_lijsten)
+    webapp.router.add_post("/api/lijsten", api_lijst_wijzig)
+    webapp.router.add_route("*", "/api/notities", api_notities)
+    webapp.router.add_route("*", "/api/uitgaven", api_uitgaven)
+    webapp.router.add_post("/api/bon", api_bon)
+    runner = web.AppRunner(webapp, access_log=None)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", WEB_PORT).start()
+    _web_app_ref["runner"] = runner
+    log.info("App draait op 127.0.0.1:%d (bereikbaar via tailscale serve).", WEB_PORT)
+
+
+APP_HTML = r'''<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Assistent">
+<meta name="theme-color" content="#0f172a">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="manifest" href="/manifest.json">
+<title>Assistent</title>
+<style>
+:root{--bg:#f4f6fb;--card:#fff;--text:#0f172a;--muted:#64748b;--line:#e2e8f0;--accent:#0d9488;--accent-soft:#ccfbf1;--danger:#dc2626;--me:#0d9488;--me-text:#fff;--bot:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#0b1220;--card:#131c2e;--text:#e2e8f0;--muted:#94a3b8;--line:#1e293b;--accent:#2dd4bf;--accent-soft:#134e4a;--danger:#f87171;--me:#0f766e;--me-text:#f0fdfa;--bot:#131c2e}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--text);font:16px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif}
+header{padding:calc(env(safe-area-inset-top) + 14px) 18px 8px}
+header h1{margin:0;font-size:26px;letter-spacing:-.02em}
+header p{margin:2px 0 0;color:var(--muted);font-size:14px}
+main{padding:6px 14px calc(env(safe-area-inset-bottom) + 90px)}
+.view{display:none}.view.on{display:block}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px 16px;margin:10px 0}
+.card h2{margin:0 0 8px;font-size:15px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+.row{display:flex;align-items:center;gap:10px;padding:9px 0;border-top:1px solid var(--line)}
+.row:first-of-type{border-top:0}
+.row .t{flex:1;min-width:0;word-wrap:break-word}
+.muted{color:var(--muted)}
+button{font:inherit;border:0;border-radius:12px;padding:10px 14px;background:var(--accent);color:#fff;font-weight:600;cursor:pointer}
+button.ghost{background:var(--accent-soft);color:var(--text)}
+button.x{background:transparent;color:var(--muted);padding:6px 10px;font-size:18px}
+button:disabled{opacity:.5}
+input[type=text]{font:inherit;width:100%;padding:11px 13px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--text)}
+.add{display:flex;gap:8px;margin-top:10px}
+.chk{width:24px;height:24px;border-radius:50%;border:2px solid var(--accent);background:transparent;padding:0;flex:none}
+.seg{display:flex;gap:6px;margin:8px 0}
+.seg button{flex:1;background:var(--card);color:var(--text);border:1px solid var(--line)}
+.seg button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:var(--card);border-top:1px solid var(--line);padding:6px 4px calc(env(safe-area-inset-bottom) + 6px)}
+nav button{flex:1;background:transparent;color:var(--muted);padding:6px 0;font-size:11px;font-weight:500;display:flex;flex-direction:column;align-items:center;gap:2px}
+nav button span{font-size:22px;line-height:1}
+nav button.on{color:var(--accent)}
+#chatlog{display:flex;flex-direction:column;gap:8px;padding-bottom:70px}
+.b{max-width:85%;padding:10px 13px;border-radius:16px;white-space:pre-wrap;word-wrap:break-word}
+.b.me{align-self:flex-end;background:var(--me);color:var(--me-text);border-bottom-right-radius:4px}
+.b.bot{align-self:flex-start;background:var(--bot);border:1px solid var(--line);border-bottom-left-radius:4px}
+#chatbar{position:fixed;left:0;right:0;bottom:calc(env(safe-area-inset-bottom) + 62px);display:none;gap:8px;padding:8px 12px;background:var(--bg)}
+#chatbar.on{display:flex}
+.brief{white-space:pre-wrap}.brief a{color:var(--accent)}
+.spin{display:inline-block;width:14px;height:14px;border:2px solid var(--muted);border-top-color:transparent;border-radius:50%;animation:s 1s linear infinite;vertical-align:-2px}
+@keyframes s{to{transform:rotate(360deg)}}
+.big{font-size:30px;font-weight:700;margin:2px 0 6px}
+</style>
+</head>
+<body>
+<header><h1 id="title">Vandaag</h1><p id="sub"></p></header>
+<main>
+  <section class="view on" id="v-vandaag">
+    <div class="card"><h2>Weer</h2><div id="weer" class="muted">Laden…</div></div>
+    <div class="card"><h2>🧭 Je dag</h2><div id="dagplan" class="muted"><span class="spin"></span> even denken…</div></div>
+    <div class="card"><h2>📆 Afspraken</h2><div id="afspraken"></div></div>
+    <div class="card"><h2>⏰ Herinneringen</h2><div id="herinneringen"></div></div>
+    <div class="card"><h2>📰 Briefje</h2><div id="brief" class="brief muted">Het volledige briefje met nieuws.</div>
+      <div class="add"><button class="ghost" id="briefbtn">Briefje laden</button></div></div>
+  </section>
+
+  <section class="view" id="v-chat"><div id="chatlog"><div class="b bot">Vraag me iets, of zeg bijvoorbeeld "zet morgen 10:00 kapper in mijn agenda" of "herinner me vrijdag om 9 aan de tandarts".</div></div></section>
+
+  <section class="view" id="v-agenda">
+    <div class="card"><h2>Komende 30 dagen</h2><div id="agenda" class="muted">Laden…</div>
+      <div class="add"><input type="text" id="agendain" placeholder="bijv. dinsdag 14:00 tandarts"><button id="agendabtn">+</button></div></div>
+  </section>
+
+  <section class="view" id="v-lijsten">
+    <div class="seg"><button class="on" data-l="boodschappen">🛒 Boodschappen</button><button data-l="taken">✅ Taken</button></div>
+    <div class="card"><div id="lijst"></div>
+      <div class="add"><input type="text" id="lijstin" placeholder="toevoegen, meerdere met komma's"><button id="lijstbtn">+</button></div></div>
+  </section>
+
+  <section class="view" id="v-meer">
+    <div class="seg"><button class="on" data-m="notities">📝 Notities</button><button data-m="uitgaven">💶 Uitgaven</button></div>
+    <div id="m-notities">
+      <div class="card"><div class="add" style="margin-top:0"><input type="text" id="notein" placeholder="iets onthouden…"><button id="notebtn">+</button></div><div id="notes" style="margin-top:8px"></div></div>
+    </div>
+    <div id="m-uitgaven" style="display:none">
+      <div class="card"><h2>Deze maand</h2><div class="big" id="totaal">–</div><div id="cats"></div>
+        <div class="add"><label style="flex:1"><button class="ghost" style="width:100%" id="bonbtn">📷 Bon fotograferen</button></label><input type="file" id="bonin" accept="image/*" capture="environment" hidden></div>
+        <div id="bonmsg" class="muted" style="margin-top:8px"></div></div>
+      <div class="card"><h2>Bonnen</h2><div id="bonnen"></div></div>
+    </div>
+  </section>
+</main>
+<div id="chatbar"><input type="text" id="chatin" placeholder="Bericht…" enterkeyhint="send"><button id="chatbtn">↑</button></div>
+<nav>
+  <button class="on" data-v="vandaag"><span>☀️</span>Vandaag</button>
+  <button data-v="chat"><span>💬</span>Chat</button>
+  <button data-v="agenda"><span>📆</span>Agenda</button>
+  <button data-v="lijsten"><span>🛒</span>Lijsten</button>
+  <button data-v="meer"><span>📝</span>Meer</button>
+</nav>
+<script>
+const $=s=>document.querySelector(s);
+const titles={vandaag:"Vandaag",chat:"Chat",agenda:"Agenda",lijsten:"Lijsten",meer:"Meer"};
+async function api(path,body){
+  const opt=body===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)};
+  const r=await fetch(path,opt); if(!r.ok) throw new Error(r.status); return r.json();
+}
+function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e}
+function rows(box,items,empty,mk){box.replaceChildren();box.classList.remove("muted");
+  if(!items.length){box.append(el("div","muted",empty));return}
+  items.forEach((it,i)=>box.append(mk(it,i)));}
+function row(text,btn){const r=el("div","row");if(btn)r.append(btn);r.append(el("div","t",text));return r}
+
+// navigatie
+let loaded={};
+document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>show(b.dataset.v));
+function show(v){
+  document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("on",b.dataset.v===v));
+  document.querySelectorAll(".view").forEach(s=>s.classList.toggle("on",s.id==="v-"+v));
+  $("#title").textContent=titles[v]; $("#chatbar").classList.toggle("on",v==="chat");
+  if(v==="agenda")loadAgenda(); if(v==="lijsten")loadLijst(); if(v==="meer")loadMeer();
+  if(v==="chat")setTimeout(()=>window.scrollTo(0,document.body.scrollHeight),50);
+}
+
+// vandaag
+async function loadVandaag(){
+  try{const d=await api("/api/vandaag");
+    $("#sub").textContent=d.groet.replace(/^\S+\s/,"")+" · "+d.datum;
+    rows($("#weer"),d.weer,"–",t=>el("div","",t));
+    rows($("#afspraken"),d.afspraken,d.agenda_aan?"Niets gepland vandaag en morgen.":"Google Agenda niet gekoppeld.",t=>row(t));
+    rows($("#herinneringen"),d.herinneringen,"Geen herinneringen vandaag of morgen.",t=>row(t));
+  }catch(e){$("#weer").textContent="Kon niet laden ("+e.message+")."}
+  try{const p=await api("/api/dagplan",{});$("#dagplan").classList.remove("muted");$("#dagplan").style.whiteSpace="pre-wrap";$("#dagplan").textContent=p.tekst||"Geen bijzonderheden."}
+  catch(e){$("#dagplan").textContent="Lukte nu niet."}
+}
+$("#briefbtn").onclick=async()=>{const b=$("#briefbtn");b.disabled=true;$("#brief").innerHTML='<span class="spin"></span> briefje maken, duurt ±30 sec…';
+  try{const d=await api("/api/briefje",{});$("#brief").classList.remove("muted");$("#brief").innerHTML=d.html;
+    $("#brief").querySelectorAll("a").forEach(a=>{a.target="_blank";a.rel="noopener"})}
+  catch(e){$("#brief").textContent="Lukte niet ("+e.message+")."} b.disabled=false};
+
+// chat
+function bubble(text,who){const b=el("div","b "+who,text);$("#chatlog").append(b);window.scrollTo(0,document.body.scrollHeight);return b}
+async function send(){const t=$("#chatin").value.trim();if(!t)return;$("#chatin").value="";bubble(t,"me");
+  const w=bubble("…","bot");
+  try{const d=await api("/api/chat",{tekst:t});w.remove();(d.antwoorden.length?d.antwoorden:["(geen antwoord)"]).forEach(a=>bubble(a,"bot"));loaded={}}
+  catch(e){w.textContent="Fout ("+e.message+"). Probeer het nog eens."}}
+$("#chatbtn").onclick=send;$("#chatin").onkeydown=e=>{if(e.key==="Enter")send()};
+
+// agenda
+async function loadAgenda(){const box=$("#agenda");
+  try{const d=await api("/api/agenda");if(!d.aan){box.textContent="Google Agenda is niet gekoppeld.";return}
+    rows(box,d.items,"Niets gepland.",it=>{const x=el("button","x","✕");x.onclick=async()=>{if(!confirm("Verwijderen?\n"+it.tekst))return;
+      await api("/api/agenda/weg",{id:it.id});loadAgenda()};const r=row(it.tekst);r.append(x);return r})}
+  catch(e){box.textContent="Kon niet laden ("+e.message+")."}}
+$("#agendabtn").onclick=async()=>{const t=$("#agendain").value.trim();if(!t)return;$("#agendabtn").disabled=true;
+  try{const d=await api("/api/chat",{tekst:"zet "+t+" in mijn agenda"});$("#agendain").value="";alert(d.antwoorden.join("\n\n"));loadAgenda()}
+  finally{$("#agendabtn").disabled=false}};
+
+// lijsten
+let lijst="boodschappen";
+document.querySelectorAll("[data-l]").forEach(b=>b.onclick=()=>{lijst=b.dataset.l;document.querySelectorAll("[data-l]").forEach(x=>x.classList.toggle("on",x===b));loadLijst()});
+function drawLijst(d){rows($("#lijst"),d[lijst],"Lijst is leeg.",(t,i)=>{const c=el("button","chk");c.title="afvinken";
+  c.onclick=async()=>drawLijst(await api("/api/lijsten",{lijst,actie:"af",nummer:i+1}));return row(t,c)})}
+async function loadLijst(){try{drawLijst(await api("/api/lijsten"))}catch(e){$("#lijst").textContent="Kon niet laden."}}
+async function addLijst(){const t=$("#lijstin").value.trim();if(!t)return;$("#lijstin").value="";drawLijst(await api("/api/lijsten",{lijst,actie:"toevoegen",tekst:t}))}
+$("#lijstbtn").onclick=addLijst;$("#lijstin").onkeydown=e=>{if(e.key==="Enter")addLijst()};
+
+// meer: notities en uitgaven
+let meer="notities";
+document.querySelectorAll("[data-m]").forEach(b=>b.onclick=()=>{meer=b.dataset.m;document.querySelectorAll("[data-m]").forEach(x=>x.classList.toggle("on",x===b));
+  $("#m-notities").style.display=meer==="notities"?"":"none";$("#m-uitgaven").style.display=meer==="uitgaven"?"":"none";loadMeer()});
+function loadMeer(){meer==="notities"?loadNotes():loadUitgaven()}
+function drawNotes(list){rows($("#notes"),list,"Nog geen notities.",n=>{const x=el("button","x","✕");
+  x.onclick=async()=>{if(confirm("Notitie verwijderen?"))drawNotes(await api("/api/notities",{actie:"weg",id:n.id}))};
+  const r=row(n.text+"  ·  "+n.datum);r.append(x);return r})}
+async function loadNotes(){try{drawNotes(await api("/api/notities"))}catch(e){$("#notes").textContent="Kon niet laden."}}
+async function addNote(){const t=$("#notein").value.trim();if(!t)return;$("#notein").value="";drawNotes(await api("/api/notities",{actie:"toevoegen",tekst:t}))}
+$("#notebtn").onclick=addNote;$("#notein").onkeydown=e=>{if(e.key==="Enter")addNote()};
+function drawUitgaven(d){$("#totaal").textContent=d.totaal;
+  rows($("#cats"),d.categorieen,"Nog geen uitgaven deze maand.",c=>row(c[0]+": "+c[1]));
+  rows($("#bonnen"),d.bonnen,"Nog geen bonnen.",b=>{const x=el("button","x","✕");
+    x.onclick=async()=>{if(confirm("Bon verwijderen?\n"+b.tekst))drawUitgaven(await api("/api/uitgaven",{actie:"weg",id:b.id}))};
+    const r=row(b.tekst+" ("+b.categorie+")");r.append(x);return r})}
+async function loadUitgaven(){try{drawUitgaven(await api("/api/uitgaven"))}catch(e){$("#bonnen").textContent="Kon niet laden."}}
+$("#bonbtn").onclick=()=>$("#bonin").click();
+$("#bonin").onchange=async()=>{const f=$("#bonin").files[0];if(!f)return;$("#bonmsg").innerHTML='<span class="spin"></span> bon lezen…';
+  const fd=new FormData();fd.append("foto",f);
+  try{const r=await fetch("/api/bon",{method:"POST",body:fd});const d=await r.json();$("#bonmsg").textContent=d.antwoorden.join("\n");loadUitgaven()}
+  catch(e){$("#bonmsg").textContent="Lukte niet ("+e.message+")."} $("#bonin").value=""};
+
+loadVandaag();
+</script>
+</body>
+</html>
+'''
+
+
 # ---------- Links samenvatten ----------
 
 async def is_public_host(host: str) -> bool:
@@ -2955,6 +3419,11 @@ async def on_startup(app: Application) -> None:
                 schedule(app, r, due)
         count += 1
     log.info("%d herinnering(en) ingepland na opstarten.", count)
+
+    try:
+        await start_web(app)
+    except Exception as exc:
+        log.error("App starten mislukt: %s", exc)
 
     global fallback_model
     fallback_model = await detect_fallback_model()
