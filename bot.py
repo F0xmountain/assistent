@@ -674,6 +674,9 @@ def weather_text(code: int) -> str:
     return "wisselend"
 
 
+_forecast_cache = None   # (tijdstip, gegevens) van de laatste goede weersverwachting
+
+
 async def fetch_forecast() -> dict:
     params = {
         "latitude": LATITUDE,
@@ -686,10 +689,27 @@ async def fetch_forecast() -> dict:
         "timezone": "Europe/Amsterdam",
         "forecast_days": 4,
     }
-    async with httpx.AsyncClient(timeout=15) as client:
-        r = await client.get(WEATHER_URL, params=params)
-        r.raise_for_status()
-        return r.json()
+    # Open-Meteo hapert soms even (time-out, drukte). Drie pogingen, en anders
+    # de laatste goede verwachting gebruiken als die niet ouder is dan 3 uur.
+    global _forecast_cache
+    last_exc = None
+    for delay in (0, 3, 10):
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            async with httpx.AsyncClient(timeout=25, headers=USER_AGENT) as client:
+                r = await client.get(WEATHER_URL, params=params)
+                r.raise_for_status()
+                data = r.json()
+            _forecast_cache = (time.monotonic(), data)
+            return data
+        except Exception as exc:
+            last_exc = exc
+            log.warning("Weer ophalen mislukt (%s), nieuwe poging.", repr(exc))
+    if _forecast_cache and time.monotonic() - _forecast_cache[0] < 3 * 3600:
+        log.warning("Weer: gebruik de laatste goede verwachting.")
+        return _forecast_cache[1]
+    raise last_exc
 
 
 def hourly_rows(data: dict) -> list[dict]:
@@ -981,6 +1001,10 @@ async def archive_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         log.info("Nieuwsarchief: %d nieuw, %d totaal.", added, total)
     except Exception as exc:
         log.error("Nieuwsarchief bijwerken mislukt: %s", exc)
+    try:
+        await fetch_forecast()   # houdt een verse weersverwachting achter de hand
+    except Exception:
+        pass
 
 
 # ---------- Cijfers (ECB en FRED) ----------
@@ -1246,7 +1270,7 @@ async def build_brief() -> str:
     )
 
     if isinstance(forecast, Exception):
-        log.warning("Weer mislukt: %s", forecast)
+        log.warning("Weer mislukt: %r", forecast)
         weather_lines = ["Weergegevens niet beschikbaar."]
     else:
         weather_lines = weather_now_lines(forecast) + weather_daypart_lines(forecast, False)
