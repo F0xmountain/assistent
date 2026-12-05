@@ -43,10 +43,14 @@ chown -R root:assistent "$DIR"
 chmod -R g+rX,o-rwx "$DIR"
 
 stap "3/5 Nummers instellen"
-read -rp "Prepaid-nummer van de bot (bijv. 31612345678): " BOTNR
-read -rp "Jouw eigen WhatsApp-nummer (bijv. 31687654321): " MIJNNR
-zet WHATSAPP_NUMBER "${BOTNR//[^0-9]/}"
-zet WHATSAPP_ALLOWED "${MIJNNR//[^0-9]/}"
+if grep -q '^WHATSAPP_ALLOWED=.' "$ENV"; then
+  echo "Nummers staan al ingesteld, die blijven zo."
+else
+  read -rp "Prepaid-nummer van de bot (bijv. 31612345678): " BOTNR
+  read -rp "Jouw eigen WhatsApp-nummer (bijv. 31687654321): " MIJNNR
+  zet WHATSAPP_NUMBER "${BOTNR//[^0-9]/}"
+  zet WHATSAPP_ALLOWED "${MIJNNR//[^0-9]/}"
+fi
 if ! grep -q '^WHATSAPP_BRIDGE_TOKEN=.' "$ENV"; then
   zet WHATSAPP_BRIDGE_TOKEN "$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 fi

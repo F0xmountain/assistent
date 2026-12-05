@@ -41,6 +41,7 @@ Optionele instellingen in assistent.env:
 """
 
 import asyncio
+import base64
 import csv
 import hashlib
 import hmac
@@ -215,10 +216,11 @@ FOMC_DECISIONS = [
 DAYPARTS = [("Nacht", 0, 6), ("Ochtend", 6, 12), ("Middag", 12, 18), ("Avond", 18, 24)]
 
 SYSTEM_PROMPT = (
-    "Je bent een persoonlijke assistent die via Telegram praat met je eigenaar. "
+    "Je bent een persoonlijke assistent die via Telegram en WhatsApp praat met je eigenaar. "
     "Antwoord in het Nederlands, tenzij de gebruiker een andere taal gebruikt. "
     "Wees kort en to the point. Gebruik geen tabellen of zware opmaak. "
-    "Je kunt zelf geen acties uitvoeren en geen websites bezoeken. "
+    "Je kunt zelf geen acties uitvoeren. Je kunt wel zoeken met Google: doe dat bij vragen over "
+    "nieuws, actuele gebeurtenissen, prijzen of feiten die je niet zeker weet, en noem kort de bron. "
     "De bot zet zelf herinneringen, afspraken in de Google Agenda, boodschappen, taken en "
     "notities als de gebruiker daar in gewone taal om vraagt, en kan afspraken verwijderen "
     "('verwijder de tandarts uit mijn agenda'). Lukt iets niet, verwijs dan naar de commando's: "
@@ -437,9 +439,15 @@ BREAKING = (CONFIG.get("BREAKING") or "aan").strip().lower() not in ("uit", "nee
 SPOKEN_BRIEF = (CONFIG.get("SPOKEN_BRIEF") or "aan").strip().lower() not in ("uit", "nee", "off")
 TTS_SETTING = (CONFIG.get("TTS_MODEL") or "auto").strip()
 TTS_VOICE = (CONFIG.get("TTS_VOICE") or "Kore").strip()
+# Zoeken met Google bij vragen (Gemini-zoekfunctie). Werkt alleen met een betaalde API-sleutel;
+# 5000 zoekopdrachten per maand gratis. Lukt het niet, dan antwoordt de bot zonder zoeken.
+WEB_SEARCH = (CONFIG.get("ZOEKEN") or "aan").strip().lower() not in ("uit", "nee", "off")
 WEB_PORT = int(CONFIG.get("WEB_PORT") or 8765)        # 0 = eigen app uit
 WEB_USERS = {u.strip().lower() for u in (CONFIG.get("WEB_USERS") or "").split(",") if u.strip()}
 BRIDGE_TOKEN = (CONFIG.get("WHATSAPP_BRIDGE_TOKEN") or "").strip()   # WhatsApp-brug op deze laptop
+# Meldingen (briefje, herinneringen, nieuws): "whatsapp" (Telegram als back-up), "beide" of "telegram"
+WA_MELDINGEN = (CONFIG.get("WHATSAPP_MELDINGEN") or "whatsapp").strip().lower()
+WA_PUSH_PORT = int(CONFIG.get("WHATSAPP_PUSH_PORT") or 8766)
 GCAL_ID = (CONFIG.get("GOOGLE_CALENDAR_ID") or "").strip()
 GCAL_KEY_FILE = Path(CONFIG.get("GOOGLE_KEY_FILE") or "/etc/assistent/google-agenda.json")
 
@@ -453,13 +461,15 @@ gemini_events: deque = deque(maxlen=2000)  # (tijdstip, soort) voor /gebruik
 
 # ---------- Gemini met herkansing ----------
 
-def gen_config(system: str, json_output: bool = False) -> types.GenerateContentConfig:
+def gen_config(system: str, json_output: bool = False, search: bool = False) -> types.GenerateContentConfig:
     kwargs = {
         "system_instruction": system,
         "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
     }
     if json_output:
         kwargs["response_mime_type"] = "application/json"
+    if search:
+        kwargs["tools"] = [types.Tool(google_search=types.GoogleSearch())]
     return types.GenerateContentConfig(**kwargs)
 
 
@@ -496,7 +506,7 @@ async def _call(model: str, contents, config):
     return response
 
 
-async def generate(contents, system: str, json_output: bool = False):
+async def generate(contents, system: str, json_output: bool = False, search: bool = False):
     """Vraag aan Gemini, met herkansingen en zo nodig een reservemodel.
 
     Snel waar het kan: korte omzettingen naar JSON (lijst, agenda, herinnering)
@@ -505,7 +515,7 @@ async def generate(contents, system: str, json_output: bool = False):
     van eerst een minuut te wachten.
     """
     global main_busy_until
-    config = gen_config(system, json_output)
+    config = gen_config(system, json_output, search)
     track("verzoek")
     busy = time.monotonic() < main_busy_until
     if fallback_model and (json_output or busy):
@@ -653,6 +663,32 @@ async def send_html(bot, chat_id: int, text: str) -> None:
         except Exception as exc:
             log.warning("HTML-bericht mislukt, stuur platte tekst: %s", exc)
             await bot.send_message(chat_id=chat_id, text=strip_tags(chunk))
+
+
+async def wa_send(text: str = "", voice: bytes = None) -> bool:
+    """Stuur iets naar je eigen WhatsApp via de brug. True als het gelukt is."""
+    if not BRIDGE_TOKEN or WA_MELDINGEN not in ("whatsapp", "beide"):
+        return False
+    body = {"tekst": text}
+    if voice:
+        body["spraak"] = base64.b64encode(voice).decode()
+    try:
+        async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
+            r = await client.post(f"http://127.0.0.1:{WA_PUSH_PORT}/send", json=body,
+                                  headers={"X-Assistent-Bridge": BRIDGE_TOKEN})
+        if r.status_code == 200:
+            return True
+        log.warning("WhatsApp-melding mislukt (%s), via Telegram.", r.status_code)
+    except Exception as exc:
+        log.warning("WhatsApp-melding mislukt (%s), via Telegram.", type(exc).__name__)
+    return False
+
+
+async def notify(bot, html_text: str) -> None:
+    """Melding aan jou: via WhatsApp, met Telegram als back-up (of allebei)."""
+    if await wa_send(html_text) and WA_MELDINGEN != "beide":
+        return
+    await send_html(bot, ALLOWED_USER_ID, html_text)
 
 
 def load_json(path: Path) -> list:
@@ -1081,7 +1117,7 @@ async def breaking_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         kop = str(hit.get("kop") or "").strip()[:150]
         if not item or not kop:
             continue
-        await send_html(context.bot, ALLOWED_USER_ID, f"🚨 <b>{esc(kop)}</b>\n{source_link(item)}")
+        await notify(context.bot, f"🚨 <b>{esc(kop)}</b>\n{source_link(item)}")
         all_sent = load_json(BREAKING_FILE)[-200:]
         all_sent.append({"datum": now.isoformat(timespec="minutes"), "kop": kop, "link": item.get("link", "")})
         save_json(BREAKING_FILE, all_sent)
@@ -1441,9 +1477,9 @@ async def build_brief() -> str:
 
 async def morning_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     brief = await build_brief()
-    await send_html(context.bot, ALLOWED_USER_ID, brief)
+    await notify(context.bot, brief)
     if SPOKEN_BRIEF:
-        await send_spoken(context.bot, ALLOWED_USER_ID, brief)
+        await send_spoken(context.bot, ALLOWED_USER_ID, brief, push=True)
 
 
 async def cmd_briefje(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1516,7 +1552,7 @@ async def build_weekly() -> str:
 
 
 async def weekly_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    await send_html(context.bot, ALLOWED_USER_ID, await build_weekly())
+    await notify(context.bot, await build_weekly())
 
 
 async def cmd_week(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1746,7 +1782,7 @@ async def health_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             "herstart lijkt niet te lukken. Herstart hem handmatig."
         )
     for text in alerts:
-        await context.bot.send_message(chat_id=ALLOWED_USER_ID, text=text)
+        await notify(context.bot, esc(text))
 
 
 # ---------- Herinneringen ----------
@@ -1828,11 +1864,18 @@ def describe(r: dict) -> str:
 
 async def fire_reminder(context: ContextTypes.DEFAULT_TYPE) -> None:
     r = context.job.data
+
+    async def say(text: str) -> None:
+        if r["chat_id"] == ALLOWED_USER_ID:
+            await notify(context.bot, esc(text))
+        else:
+            await context.bot.send_message(chat_id=r["chat_id"], text=text)
+
     if r.get("repeat"):
-        await context.bot.send_message(chat_id=r["chat_id"], text=f"🔁 Herinnering: {r['text']}")
+        await say(f"🔁 Herinnering: {r['text']}")
         return
     prefix = "⏰ Gemiste herinnering" if r.get("missed") else "⏰ Herinnering"
-    await context.bot.send_message(chat_id=r["chat_id"], text=f"{prefix}: {r['text']}")
+    await say(f"{prefix}: {r['text']}")
     save_json(REMINDERS_FILE, [x for x in load_json(REMINDERS_FILE) if x["id"] != r["id"]])
 
 
@@ -2681,7 +2724,7 @@ async def speak(text: str) -> bytes:
     return await pcm_to_ogg(pcm)
 
 
-async def send_spoken(bot, chat_id: int, brief_html: str) -> None:
+async def send_spoken(bot, chat_id: int, brief_html: str, push: bool = False) -> None:
     if not shutil.which("ffmpeg"):
         log.warning("Gesproken briefje overgeslagen: ffmpeg ontbreekt.")
         return
@@ -2691,6 +2734,8 @@ async def send_spoken(bot, chat_id: int, brief_html: str) -> None:
         if not script:
             return
         audio = await speak(script)
+        if push and await wa_send("🎧 Je briefje om te luisteren", voice=audio) and WA_MELDINGEN != "beide":
+            return
         await bot.send_voice(chat_id=chat_id, voice=audio, caption="🎧 Je briefje om te luisteren")
     except Exception as exc:
         log.warning("Gesproken briefje mislukt: %s", exc)
@@ -2855,16 +2900,47 @@ class WebMsg:
     def __init__(self) -> None:
         self.chat_id = ALLOWED_USER_ID
         self.replies: list[str] = []
+        self.voices: list[bytes] = []
+        self.text = self.caption = ""
+        self.photo = self.document = self.voice = self.audio = None
 
     async def reply_text(self, text, **kwargs) -> None:
         self.replies.append(str(text))
 
 
-async def _noop(*args, **kwargs) -> None:
-    return None
+class WebMedia:
+    """Foto of spraakbericht van WhatsApp, met dezelfde vorm als een Telegram-bestand."""
+
+    def __init__(self, data: bytes, mime: str, duration: int = 0) -> None:
+        self.data, self.mime_type, self.duration, self.file_size = data, mime, duration, len(data)
+
+    async def get_file(self):
+        return self
+
+    async def download_as_bytearray(self) -> bytearray:
+        return bytearray(self.data)
 
 
-def web_context():
+class WebBot:
+    """Vangt wat de bot zou sturen op, zodat de app of WhatsApp het kan tonen."""
+
+    def __init__(self, msg: WebMsg) -> None:
+        self.msg = msg
+
+    async def send_chat_action(self, *args, **kwargs) -> None:
+        return None
+
+    async def send_message(self, chat_id=None, text="", **kwargs) -> None:
+        self.msg.replies.append(str(text))
+
+    async def send_voice(self, chat_id=None, voice=None, caption=None, **kwargs) -> None:
+        if voice:
+            self.msg.voices.append(bytes(voice))
+        if caption:
+            self.msg.replies.append(str(caption))
+
+
+def web_context(args: list[str] = None):
     from types import SimpleNamespace
     tg_app = _web_app_ref["app"]
     msg = WebMsg()
@@ -2874,10 +2950,10 @@ def web_context():
         effective_chat=SimpleNamespace(id=ALLOWED_USER_ID),
     )
     context = SimpleNamespace(
-        bot=SimpleNamespace(send_chat_action=_noop),
+        bot=WebBot(msg),
         application=tg_app,
         job_queue=tg_app.job_queue,
-        args=[],
+        args=args or [],
     )
     return msg, update, context
 
@@ -2888,7 +2964,7 @@ if web is not None:
         # De WhatsApp-brug draait op deze laptop en mag alleen de chat gebruiken.
         bridge = request.headers.get("X-Assistent-Bridge", "")
         if bridge:
-            if (BRIDGE_TOKEN and request.path == "/api/chat"
+            if (BRIDGE_TOKEN and request.path in ("/api/chat", "/api/whatsapp")
                     and hmac.compare_digest(bridge.encode(), BRIDGE_TOKEN.encode())):
                 return await handler(request)
             log.warning("App: WhatsApp-brug geweigerd (verkeerde sleutel)")
@@ -2948,6 +3024,62 @@ async def api_chat(request):
         log.error("App-chat mislukt: %s", exc)
         msg.replies.append(f"Er ging iets mis ({short_reason(exc)}).")
     return jres({"antwoorden": msg.replies})
+
+
+# Commando's werken op WhatsApp ook zonder slash: "briefje", "dag", "boodschappen melk".
+WA_ARGS_WITHOUT_SLASH = {"boodschappen", "taken"}
+
+
+def wa_command(text: str):
+    commands = {
+        "help": cmd_help, "briefje": cmd_briefje, "week": cmd_week, "agenda": cmd_agenda,
+        "weer": cmd_weer, "status": cmd_status, "bronnen": cmd_bronnen, "versie": cmd_versie,
+        "gebruik": cmd_gebruik, "herinner": cmd_herinner, "lijst": cmd_lijst,
+        "verwijder": cmd_verwijder, "reset": cmd_reset, "afspraken": cmd_afspraken,
+        "boodschappen": cmd_boodschappen, "taken": cmd_taken, "notities": cmd_notities,
+        "dag": cmd_dag, "open": cmd_open, "luister": cmd_luister, "uitgaven": cmd_uitgaven,
+    }
+    m = re.match(r"^(/)?([A-Za-z]+)[!?.]?(?:\s+(.*))?$", text.strip(), re.DOTALL)
+    if not m:
+        return None
+    slash, name, rest = m.group(1), m.group(2).lower(), (m.group(3) or "").strip()
+    if name not in commands:
+        return None
+    if not slash and rest and name not in WA_ARGS_WITHOUT_SLASH:
+        return None   # gewone zin, bijvoorbeeld "open eindjes van vandaag?"
+    return commands[name], rest.split()
+
+
+async def api_whatsapp(request):
+    """Bericht van de WhatsApp-brug: tekst, commando, foto of spraak."""
+    body = await request.json()
+    kind = str(body.get("soort") or "tekst")
+    text = str(body.get("tekst") or "").strip()[:4000]
+    data = base64.b64decode(body["data"]) if body.get("data") else b""
+    mime = str(body.get("mime") or "")
+    try:
+        if kind == "foto" and data:
+            msg, update, context = web_context()
+            msg.caption = text
+            msg.photo = [WebMedia(data, mime or "image/jpeg")]
+            await on_photo(update, context)
+        elif kind == "spraak" and data:
+            msg, update, context = web_context()
+            msg.voice = WebMedia(data, mime or "audio/ogg", int(body.get("seconden") or 0))
+            await on_voice(update, context)
+        else:
+            found = wa_command(text) if text else None
+            msg, update, context = web_context(found[1] if found else None)
+            msg.text = text
+            if found:
+                await found[0](update, context)
+            elif text:
+                await handle_text(update, context, text)
+    except Exception as exc:
+        log.error("WhatsApp-bericht mislukt: %s", exc)
+        msg.replies.append(f"Er ging iets mis ({short_reason(exc)}).")
+    return jres({"antwoorden": msg.replies,
+                 "spraak": [base64.b64encode(v).decode() for v in msg.voices]})
 
 
 async def api_agenda(request):
@@ -3098,7 +3230,7 @@ async def start_web(tg_app: Application) -> None:
     if not WEB_PORT:
         return
     _web_app_ref["app"] = tg_app
-    webapp = web.Application(middlewares=[web_guard], client_max_size=MAX_IMAGE_BYTES + 100_000)
+    webapp = web.Application(middlewares=[web_guard], client_max_size=MAX_IMAGE_BYTES * 14 // 10 + 100_000)
     webapp.router.add_get("/", web_index)
     webapp.router.add_get("/manifest.json", web_manifest)
     webapp.router.add_get("/icon.png", web_icon)
@@ -3106,6 +3238,7 @@ async def start_web(tg_app: Application) -> None:
     webapp.router.add_post("/api/dagplan", api_dagplan)
     webapp.router.add_post("/api/briefje", api_briefje)
     webapp.router.add_post("/api/chat", api_chat)
+    webapp.router.add_post("/api/whatsapp", api_whatsapp)
     webapp.router.add_get("/api/agenda", api_agenda)
     webapp.router.add_post("/api/agenda/weg", api_agenda_weg)
     webapp.router.add_get("/api/lijsten", api_lijsten)
@@ -3396,7 +3529,11 @@ async def summarize_link(msg, url: str, question: str) -> None:
 
 # ---------- AI-chat ----------
 
+search_off_until = 0.0
+
+
 async def ask_gemini(chat_id: int, question: str) -> str:
+    global search_off_until
     hist = history[chat_id]
     system = f"{SYSTEM_PROMPT} Huidige datum en tijd: {fmt(datetime.now(TZ))}."
 
@@ -3435,10 +3572,38 @@ async def ask_gemini(chat_id: int, question: str) -> str:
         )
 
     user_msg = types.Content(role="user", parts=[types.Part(text=question)])
-    response = await generate(list(hist) + [user_msg], system)
+    contents = list(hist) + [user_msg]
+    response = None
+    if WEB_SEARCH and time.monotonic() > search_off_until:
+        try:
+            response = await generate(contents, system, search=True)
+        except Exception as exc:
+            if not is_retryable(exc):
+                # Bijvoorbeeld een gratis API-sleutel: zoeken kan dan niet. Een uur niet meer proberen.
+                search_off_until = time.monotonic() + 3600
+            log.warning("Zoeken met Google lukt niet, antwoord zonder zoeken: %s", short_reason(exc))
+    if response is None:
+        response = await generate(contents, system)
     answer = (response.text or "").strip() or "(Geen antwoord ontvangen.)"
     remember(chat_id, question, answer)
+    sources = search_sources(response)
+    if sources:
+        answer += "\n\n🔎 " + ", ".join(sources)
     return answer
+
+
+def search_sources(response) -> list[str]:
+    """Namen van de websites die Google-zoeken gebruikte (hooguit drie)."""
+    try:
+        chunks = response.candidates[0].grounding_metadata.grounding_chunks or []
+    except (AttributeError, IndexError, TypeError):
+        return []
+    names = []
+    for chunk in chunks:
+        title = (getattr(getattr(chunk, "web", None), "title", "") or "").strip()
+        if title and title not in names:
+            names.append(title)
+    return names[:3]
 
 
 HELP_QUESTION = re.compile(r"\b(commando'?s?|commands?|wat kan je|wat kun je|hulp|help)\b", re.IGNORECASE)
