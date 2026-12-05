@@ -336,10 +336,136 @@ async function setHouseGroup(jid, on) {
   }
 }
 
-// Mag deze gast nu iets vragen? Geeft "ok", "stil" (niets zeggen) of een tekst om één keer te sturen.
-function guestAllowed(id) {
+// ---------- Toegang (rangen) ----------
+// Regelen vanuit je eigen WhatsApp-chat met de bot:
+//   "toegang"                      -> lijst
+//   "toegang 0612345678 B"         -> rang geven (A, B, C of zwart)
+//   "toegang 0612345678 B 7 dagen" -> tijdelijk
+//   "toegang 0612345678 weg"       -> rang weghalen
+//   Een contact delen met de bot   -> bot vraagt welke rang
+//   Onbekende stuurt een appje     -> bot vraagt jou welke rang (antwoord "A", "B", "C", "zwart" of "nee")
+// Gasten (A/B/C) kunnen het rooster en algemene vragen stellen, nooit jouw eigen gegevens.
+
+const ACCESS_FILE = env.WHATSAPP_ACCESS_FILE || "/opt/assistent/data/whatsapp-toegang.json";
+const RANKS = {
+  A: { max: Infinity, uitleg: "onbeperkt chatten" },
+  B: { max: Number(env.WHATSAPP_RANG_B || 5), uitleg: "" },
+  C: { max: Number(env.WHATSAPP_RANG_C || 2), uitleg: "" },
+  ZWART: { max: 0, uitleg: "genegeerd" },
+};
+RANKS.B.uitleg = `max ${RANKS.B.max} per dag`;
+RANKS.C.uitleg = `max ${RANKS.C.max} per dag`;
+let access = loadAccess();
+let pendingRank = null;   // {id, naam, tot}: wacht op jouw antwoord A/B/C/zwart (30 minuten)
+
+function loadAccess() {
+  try {
+    return JSON.parse(fs.readFileSync(ACCESS_FILE, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+function saveAccess() {
+  try {
+    fs.writeFileSync(ACCESS_FILE, JSON.stringify(access, null, 1));
+  } catch (e) {
+    say(`Toegang opslaan mislukt: ${e.message}`);
+  }
+}
+
+// 06-12345678, +31 6 1234 5678 en 0031612345678 worden allemaal 31612345678.
+function normalizeNumber(v) {
+  let n = digits(v);
+  if (/^0[1-9]/.test(String(v).replace(/\D/g, ""))) n = "31" + n.slice(1);
+  return n;
+}
+
+function rankOf(ids) {
   const now = Date.now();
-  if (!id || BLOCKED.has(id)) return "stil";
+  for (const id of ids) {
+    const a = access[id];
+    if (!a) continue;
+    if (a.tot && a.tot < now) {
+      delete access[id];
+      saveAccess();
+      continue;
+    }
+    return a.rang;
+  }
+  return null;
+}
+
+function setRank(id, rang, naam, days) {
+  if (rang === "WEG") {
+    delete access[id];
+  } else {
+    access[id] = { rang, naam: naam || access[id]?.naam || "", sinds: new Date().toISOString().slice(0, 10),
+      ...(days ? { tot: Date.now() + days * 86400_000 } : {}) };
+  }
+  saveAccess();
+}
+
+function accessList() {
+  const rows = Object.entries(access).map(([id, a]) => {
+    const tot = a.tot ? ` (tot ${new Date(a.tot).toISOString().slice(0, 10)})` : "";
+    return `• ${a.naam ? a.naam + " " : ""}+${id}: ${a.rang === "ZWART" ? "zwart" : a.rang}${tot}`;
+  });
+  return "🔐 Toegang\n" + (rows.length ? rows.join("\n") : "Nog niemand.") + "\n\n" +
+    `A = ${RANKS.A.uitleg}, B = ${RANKS.B.uitleg}, C = ${RANKS.C.uitleg}, zwart = ${RANKS.ZWART.uitleg}.\n` +
+    "Toevoegen: toegang 0612345678 B (of deel een contact met mij).";
+}
+
+function parseRank(word) {
+  const w = String(word || "").toUpperCase();
+  if (["A", "B", "C"].includes(w)) return w;
+  if (["ZWART", "BLOKKEER", "BLACK"].includes(w)) return "ZWART";
+  if (["WEG", "NEE", "VERWIJDER"].includes(w)) return "WEG";
+  return null;
+}
+
+// Beheerberichten van de eigenaar. Geeft een antwoord, of null als het geen beheerbericht is.
+function ownerAccessCommand(m) {
+  const c = m.message || {};
+  const card = c.contactMessage || c.contactsArrayMessage?.contacts?.[0];
+  if (card?.vcard) {
+    const num = (card.vcard.match(/waid=(\d+)/) || card.vcard.match(/TEL[^:]*:([+\d\s-]+)/) || [])[1];
+    if (!num) return "Ik zie geen telefoonnummer in dat contact.";
+    pendingRank = { id: normalizeNumber(num), naam: card.displayName || "", tot: Date.now() + 1800_000 };
+    return `Welke rang krijgt ${pendingRank.naam || "+" + pendingRank.id}? Antwoord met A, B, C, zwart of nee.\n` +
+      `A = ${RANKS.A.uitleg}, B = ${RANKS.B.uitleg}, C = ${RANKS.C.uitleg}.`;
+  }
+  const text = messageText(m);
+  if (pendingRank && pendingRank.tot < Date.now()) pendingRank = null;
+  if (pendingRank) {
+    const r = text.match(/^\s*([a-z]+)(?:\s+(\d+)\s*dag(?:en)?)?\s*[.!]?\s*$/i);
+    const rang = r && parseRank(r[1]);
+    if (rang) {
+      const p = pendingRank;
+      pendingRank = null;
+      if (rang === "WEG") return `Oké, ${p.naam || "+" + p.id} krijgt geen toegang.`;
+      setRank(p.id, rang, p.naam, r[2] ? Number(r[2]) : 0);
+      return `✅ ${p.naam || "+" + p.id} heeft nu rang ${rang === "ZWART" ? "zwart" : rang}` +
+        (r[2] ? ` voor ${r[2]} dagen.` : ".");
+    }
+  }
+  const t = text.match(/^\s*toegang\b\s*(.*)$/i);
+  if (!t) return null;
+  const rest = t[1].trim();
+  if (!rest) return accessList();
+  const a = rest.match(/^([+\d][\d\s-]{6,})\s+([a-z]+)(?:\s+(\d+)\s*dag(?:en)?)?\s*$/i);
+  const rang = a && parseRank(a[2]);
+  if (!rang) return "Gebruik: toegang 0612345678 B (A, B, C, zwart of weg). Of alleen: toegang";
+  const id = normalizeNumber(a[1]);
+  setRank(id, rang, "", a[3] ? Number(a[3]) : 0);
+  return rang === "WEG" ? `+${id} heeft geen rang meer.` :
+    `✅ +${id} heeft nu rang ${rang === "ZWART" ? "zwart" : rang}${a[3] ? ` voor ${a[3]} dagen` : ""}.`;
+}
+
+// Mag deze gast nu iets vragen? Geeft "ok", "stil" (niets zeggen) of een tekst om één keer te sturen.
+function guestAllowed(id, max = GUEST_MAX) {
+  const now = Date.now();
+  if (!id || BLOCKED.has(id) || max <= 0) return "stil";
   if ((guestBlockedUntil.get(id) || 0) > now) return "stil";
   const recent = (guestRecent.get(id) || []).filter((t) => now - t < 60_000);
   recent.push(now);
@@ -347,23 +473,23 @@ function guestAllowed(id) {
   if (recent.length > 5) {
     guestBlockedUntil.set(id, now + 24 * 3600_000);
     say(`Gast ${id} 24 uur geblokkeerd (spam).`);
-    telegram(`🚫 Huisgenoot ${id} stuurde te veel berichten en wordt 24 uur genegeerd.`);
+    telegram(`🚫 ${id} stuurde te veel berichten en wordt 24 uur genegeerd.`);
     return "Even pauze: te veel berichten achter elkaar. Ik reageer morgen weer.";
   }
   const day = new Date().toISOString().slice(0, 10);
   const d = guestDay.get(id)?.day === day ? guestDay.get(id) : { day, count: 0, warned: false };
   guestDay.set(id, d);
-  if (d.count >= GUEST_MAX) {
+  if (d.count >= max) {
     if (d.warned) return "stil";
     d.warned = true;
-    return `Je hebt vandaag al ${GUEST_MAX} vragen gesteld. Morgen weer!`;
+    return `Je hebt vandaag al ${max} vragen gesteld. Morgen weer!`;
   }
   d.count += 1;
   return "ok";
 }
 
-async function handleGuest(sock, m, jid, id) {
-  const check = guestAllowed(id);
+async function handleGuest(sock, m, jid, id, max) {
+  const check = guestAllowed(id, max);
   if (check === "stil") return;
   if (check !== "ok") {
     await sock.sendMessage(jid, { text: check }, { quoted: m });
@@ -418,21 +544,46 @@ async function handle(sock, m) {
         return;
       }
     } else {
-      if (houseGroups.has(jid)) await handleGuest(sock, m, jid, numbers[0] || jidId(m.key.participant));
+      const rang = rankOf(numbers);
+      if (rang === "ZWART") return;
+      // In een huisgroep mag iedereen (standaard 20 per dag); met een rang geldt die rang.
+      if (rang || houseGroups.has(jid)) {
+        await handleGuest(sock, m, jid, numbers[0] || jidId(m.key.participant), rang ? RANKS[rang].max : GUEST_MAX);
+      }
       return;
     }
   } else if (!allowed) {
-    const who = numbers[0] || jid;
+    const rang = rankOf(numbers);
+    if (rang === "ZWART") return;
+    if (rang) {
+      await handleGuest(sock, m, jid, numbers[0], RANKS[rang].max);
+      return;
+    }
+    const who = numbers[0] || jidId(jid);
     say(`Bericht van onbekende afzender genegeerd: ${who}`);
     if (!warned.has(who)) {
       warned.add(who);
-      await telegram(
-        `ℹ️ WhatsApp-bericht van ${who} genegeerd. ` +
-        (ALLOWED.length ? "Dat nummer staat niet bij WHATSAPP_ALLOWED." :
-          "Zet je eigen nummer bij WHATSAPP_ALLOWED in het instellingenbestand.")
-      );
+      // Vraag de eigenaar (op WhatsApp) of deze persoon toegang krijgt.
+      if (connected && ALLOWED.length) {
+        pendingRank = { id: who, naam: m.pushName || "", tot: Date.now() + 1800_000 };
+        const preview = messageText(m).slice(0, 100);
+        await sock.sendMessage(`${ALLOWED[0]}@s.whatsapp.net`, {
+          text: `👤 ${m.pushName || "Onbekend"} (+${who}) stuurde me: "${preview || "(geen tekst)"}"\n\n` +
+            "Toegang geven? Antwoord met A, B, C, zwart of nee.\n" +
+            `A = ${RANKS.A.uitleg}, B = ${RANKS.B.uitleg}, C = ${RANKS.C.uitleg}.`,
+        });
+      }
     }
     return;
+  }
+
+  // Jouw eigen beheerberichten (toegang, contact delen) handelt de brug zelf af.
+  if (!isGroup) {
+    const reply = ownerAccessCommand(m);
+    if (reply) {
+      await sock.sendMessage(jid, { text: reply });
+      return;
+    }
   }
 
   const c = m.message;
