@@ -663,6 +663,69 @@ async function ownerGroupCommand(sock, m) {
   return `✅ Gestuurd naar ${group.subject}.`;
 }
 
+// ---------- Herinneringen door groepsbeheerders ----------
+// In elke groep waar de bot in zit kunnen beheerders van die groep (en jij):
+//   "@bot herinner elke dinsdag om 20:00 papier aan de straat"
+//   "@bot herinneringen"              -> lijst voor deze groep
+//   "@bot verwijder herinnering 2"
+// Max 10 per groep, en alleen dagelijks, wekelijks, maandelijks of eenmalig.
+
+async function isGroupAdmin(sock, jid, numbers) {
+  try {
+    const meta = await sock.groupMetadata(jid);
+    return meta.participants.some((p) => p.admin &&
+      [p.id, p.lid, p.phoneNumber].filter(Boolean).some((x) => numbers.includes(digits(jidId(x)))));
+  } catch (e) {
+    say(`Groepsinfo ophalen mislukt: ${e.message}`);
+    return false;
+  }
+}
+
+async function callBot(path, body) {
+  const res = await fetch(`http://127.0.0.1:${PORT}${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "X-Assistent-Bridge": TOKEN },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(120_000),
+  });
+  return ((await res.json()).antwoorden || [])[0] || "Geen antwoord van de bot.";
+}
+
+async function groupReminderCommand(sock, m, jid, numbers, owner) {
+  const text = stripMentions(messageText(m));
+  const set = text.match(/^herinner(?:ing)?\s*:?\s+([\s\S]+)$/i);
+  const list = /^herinneringen\s*\??$/i.test(text);
+  const del = text.match(/^(?:verwijder|wis)\s+herinnering\s+(\d+)\s*$/i);
+  if (!set && !list && !del) return false;
+  const reply = (t) => sock.sendMessage(jid, { text: t }, { quoted: m });
+  if (!owner) {
+    if (rankOf(numbers) === "ZWART") return true;
+    if (!(await isGroupAdmin(sock, jid, numbers))) {
+      await reply("Alleen beheerders van deze groep kunnen herinneringen regelen.");
+      return true;
+    }
+    const check = guestAllowed(numbers[0], 10, text);   // ook beheerders mogen niet spammen
+    if (check !== "ok") {
+      if (check !== "stil") await reply(check);
+      return true;
+    }
+  }
+  let meta = { subject: "groep" };
+  try { meta = await sock.groupMetadata(jid); } catch {}
+  try {
+    if (set) {
+      await reply(await callBot("/api/groepherinnering", { jid, naam: meta.subject, tekst: set[1].trim(),
+        door: owner ? "" : (m.pushName || numbers[0] || "beheerder") }));
+    } else {
+      await reply(await callBot("/api/groepherinneringen", { jid, actie: del ? "weg" : "lijst",
+        nummer: del ? Number(del[1]) : null }));
+    }
+  } catch (e) {
+    await reply(`Dat lukte niet (${e.message}).`);
+  }
+  return true;
+}
+
 // Mag deze gast nu iets vragen? Geeft "ok", "stil" (niets zeggen) of een tekst om één keer te sturen.
 // Spamfilter voor gasten (jij hebt er nooit last van):
 // - meer dan 5 berichten per minuut, of 3x dezelfde tekst binnen 10 minuten -> 24 uur genegeerd
@@ -772,6 +835,7 @@ async function handle(sock, m) {
   if (isGroup) {
     // In groepen reageert de bot alleen als hij aangesproken wordt (@ of reactie op hem).
     if (!addressesBot(sock, m)) return;
+    if (await groupReminderCommand(sock, m, jid, numbers, allowed)) return;
     if (allowed) {
       const cmd = stripMentions(messageText(m)).toLowerCase().match(/^huisgroep\s+(aan|uit)[.!]?$/);
       if (cmd) {

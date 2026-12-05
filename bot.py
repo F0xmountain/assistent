@@ -3005,7 +3005,7 @@ if web is not None:
         # De WhatsApp-brug draait op deze laptop en mag alleen de chat gebruiken.
         bridge = request.headers.get("X-Assistent-Bridge", "")
         if bridge:
-            if (BRIDGE_TOKEN and request.path in ("/api/chat", "/api/whatsapp", "/api/gast", "/api/groepherinnering", "/api/roostergroep")
+            if (BRIDGE_TOKEN and request.path in ("/api/chat", "/api/whatsapp", "/api/gast", "/api/groepherinnering", "/api/groepherinneringen", "/api/roostergroep")
                     and hmac.compare_digest(bridge.encode(), BRIDGE_TOKEN.encode())):
                 return await handler(request)
             log.warning("App: WhatsApp-brug geweigerd (verkeerde sleutel)")
@@ -3178,8 +3178,11 @@ async def api_groepherinnering(request):
     jid = str(body.get("jid") or "")
     naam = str(body.get("naam") or "groep")[:60]
     text = str(body.get("tekst") or "").strip()[:500]
+    by = str(body.get("door") or "")[:40]   # leeg = jij; anders de groepsbeheerder die het vroeg
     if not jid.endswith("@g.us") or not text:
         return jres({"antwoorden": ["Gebruik: herinner Lange Leidse: elke dinsdag om 20:00 papier aan de straat"]})
+    if len(group_reminders(jid)) >= GROUP_REMINDER_MAX:
+        return jres({"antwoorden": [f"Deze groep heeft al {GROUP_REMINDER_MAX} herinneringen. Haal er eerst een weg."]})
     try:
         found = await extract_reminder(text if REMINDER_HINT.search(text) else "herinner me " + text)
     except Exception as exc:
@@ -3188,9 +3191,37 @@ async def api_groepherinnering(request):
         return jres({"antwoorden": ["Ik snap niet wanneer. Bijvoorbeeld: herinner Lange Leidse: "
                                     "elke dinsdag om 20:00 papier aan de straat"]})
     r = create_reminder(_web_app_ref["app"], ALLOWED_USER_ID, found["text"], due=found.get("due"),
-                        repeat=found.get("repeat"), group={"jid": jid, "naam": naam})
-    return jres({"antwoorden": [f"✅ Groepsherinnering gezet: {describe(r)}: {r['text']}\n"
-                                "(Alles zien: lijst. Weghalen: verwijder nummer.)"]})
+                        repeat=found.get("repeat"), group={"jid": jid, "naam": naam, "door": by})
+    hint = ("(Alles zien: @bot herinneringen. Weghalen: @bot verwijder herinnering 1.)" if by
+            else "(Alles zien: lijst. Weghalen: verwijder nummer.)")
+    return jres({"antwoorden": [f"✅ Groepsherinnering gezet: {describe(r)}: {r['text']}\n{hint}"]})
+
+
+GROUP_REMINDER_MAX = 10
+
+
+def group_reminders(jid: str) -> list[dict]:
+    return [r for r in sorted_reminders() if (r.get("groep") or {}).get("jid") == jid]
+
+
+async def api_groepherinneringen(request):
+    """Herinneringen van één groep bekijken of weghalen (voor groepsbeheerders, via de brug)."""
+    body = await request.json()
+    jid = str(body.get("jid") or "")
+    items = group_reminders(jid)
+    if body.get("actie") == "weg":
+        try:
+            r = items[int(body.get("nummer")) - 1]
+        except (TypeError, ValueError, IndexError):
+            return jres({"antwoorden": ["Welk nummer? Kijk met: @bot herinneringen"]})
+        save_json(REMINDERS_FILE, [x for x in load_json(REMINDERS_FILE) if x["id"] != r["id"]])
+        for job in _web_app_ref["app"].job_queue.get_jobs_by_name(str(r["id"])):
+            job.schedule_removal()
+        return jres({"antwoorden": [f"🗑️ Herinnering weggehaald: {r['text']}"]})
+    if not items:
+        return jres({"antwoorden": ["Deze groep heeft geen herinneringen. Zetten: @bot herinner elke dinsdag om 20:00 papier aan de straat"]})
+    lines = [f"{i}. {describe(r).split('] ', 1)[-1]}: {r['text']}" for i, r in enumerate(items, start=1)]
+    return jres({"antwoorden": ["⏰ Herinneringen voor deze groep\n" + "\n".join(lines)]})
 
 
 async def api_roostergroep(request):
@@ -3363,6 +3394,7 @@ async def start_web(tg_app: Application) -> None:
     webapp.router.add_post("/api/gast", api_gast)
     webapp.router.add_post("/api/groepherinnering", api_groepherinnering)
     webapp.router.add_post("/api/roostergroep", api_roostergroep)
+    webapp.router.add_post("/api/groepherinneringen", api_groepherinneringen)
     webapp.router.add_get("/api/agenda", api_agenda)
     webapp.router.add_post("/api/agenda/weg", api_agenda_weg)
     webapp.router.add_get("/api/lijsten", api_lijsten)
