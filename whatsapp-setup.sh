@@ -3,7 +3,7 @@
 # prepaid-nummer. Telegram blijft gewoon werken.
 #
 # Gebruik: sudo bash whatsapp-setup.sh
-# Daarna krijg je in Telegram een koppelcode voor WhatsApp.
+# Daarna krijg je in Telegram een QR-code om WhatsApp te koppelen.
 
 set -euo pipefail
 
@@ -61,6 +61,12 @@ systemctl restart assistent
 sleep 10
 
 stap "5/5 WhatsApp-brug starten"
+# Een half afgemaakte koppeling weggooien, zodat je een verse QR-code krijgt.
+AUTH=/opt/assistent/data/whatsapp-auth
+if [[ -d "$AUTH" ]] && ! grep -q '"registered": *true' "$AUTH/creds.json" 2>/dev/null; then
+  systemctl stop assistent-whatsapp 2>/dev/null || true
+  rm -rf "$AUTH"
+fi
 install -m 644 "$DIR/assistent-whatsapp.service" /etc/systemd/system/assistent-whatsapp.service
 systemctl daemon-reload
 systemctl enable assistent-whatsapp
@@ -69,10 +75,10 @@ systemctl restart assistent-whatsapp
 echo
 echo "=============================================="
 echo " Klaar. Binnen een minuut krijg je in Telegram"
-echo " een koppelcode. Vul die in op de telefoon met"
-echo " het prepaid-nummer:"
+echo " een QR-code. Scan die met de telefoon met het"
+echo " prepaid-nummer:"
 echo "   WhatsApp > Instellingen > Gekoppelde apparaten"
-echo "   > Apparaat koppelen > Koppelen met telefoonnummer"
+echo "   > Apparaat koppelen"
 echo
 echo " Logboek bekijken: journalctl -u assistent-whatsapp -f"
 echo "=============================================="
