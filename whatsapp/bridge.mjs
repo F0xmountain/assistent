@@ -3,7 +3,8 @@
 // Draait als "gekoppeld apparaat" van het prepaid-nummer (zoals WhatsApp Web).
 // Een bericht van jouw eigen nummer (tekst, foto, spraak) gaat naar de bot (127.0.0.1/api/whatsapp),
 // het antwoord gaat terug naar WhatsApp. Berichten van anderen worden genegeerd.
-// In een groep reageert de bot alleen als jij hem met @ noemt of op hem reageert.
+// In een groep reageert de bot alleen als hij met @ genoemd wordt, en altijd in gastmodus:
+// je persoonlijke gegevens (agenda, notities, uitgaven, lijstjes) komen alleen in de privéchat.
 // Meldingen van de bot (briefje, herinneringen) komen binnen op 127.0.0.1:8766/send.
 //
 // Koppelen: de brug stuurt een QR-code naar je Telegram. Scan die met de
@@ -197,7 +198,6 @@ async function sendPairingCode(sock) {
   }
 }
 
-const warned = new Set();
 let pairingAsked = false;
 let pairingTries = 0;
 let failures = 0;
@@ -343,7 +343,7 @@ async function setHouseGroup(jid, on) {
 //   "toegang 0612345678 B 7 dagen" -> tijdelijk
 //   "toegang 0612345678 weg"       -> rang weghalen
 //   Een contact delen met de bot   -> bot vraagt welke rang
-//   Onbekende stuurt een appje     -> bot vraagt jou welke rang (antwoord "A", "B", "C", "zwart" of "nee")
+//   Onbekende stuurt een appje     -> krijgt geen antwoord; staat in je volgende ochtendbriefje
 // Gasten (A/B/C) kunnen het rooster en algemene vragen stellen, nooit jouw eigen gegevens.
 
 const ACCESS_FILE = env.WHATSAPP_ACCESS_FILE || "/opt/assistent/data/whatsapp-toegang.json";
@@ -397,6 +397,7 @@ function rankOf(ids) {
 }
 
 function setRank(id, rang, naam, days) {
+  writeUnknown(readUnknown().filter((x) => x.id !== id));   // is afgehandeld
   if (rang === "WEG") {
     delete access[id];
   } else {
@@ -411,9 +412,36 @@ function accessList() {
     const tot = a.tot ? ` (tot ${new Date(a.tot).toISOString().slice(0, 10)})` : "";
     return `• ${a.naam ? a.naam + " " : ""}+${id}: ${a.rang === "ZWART" ? "zwart" : a.rang}${tot}`;
   });
+  const waiting = readUnknown().map((x) => `• ${x.naam ? x.naam + " " : ""}+${x.id}: "${x.tekst}"`);
   return "🔐 Toegang\n" + (rows.length ? rows.join("\n") : "Nog niemand.") + "\n\n" +
+    (waiting.length ? "Nieuwe afzenders (nog geen rang):\n" + waiting.join("\n") + "\n\n" : "") +
     `A = ${RANKS.A.uitleg}, B = ${RANKS.B.uitleg}, C = ${RANKS.C.uitleg}, zwart = ${RANKS.ZWART.uitleg}.\n` +
     "Toevoegen: toegang 0612345678 B (of deel een contact met mij).";
+}
+
+// Onbekenden bewaren voor het ochtendbriefje (de bot leest en leegt dit bestand).
+const UNKNOWN_FILE = env.WHATSAPP_UNKNOWN_FILE || "/opt/assistent/data/whatsapp-onbekend.json";
+
+function readUnknown() {
+  try {
+    return JSON.parse(fs.readFileSync(UNKNOWN_FILE, "utf8"));
+  } catch {
+    return [];
+  }
+}
+
+function writeUnknown(list) {
+  try {
+    fs.writeFileSync(UNKNOWN_FILE, JSON.stringify(list.slice(-20)));
+  } catch (e) {
+    say(`Onbekenden opslaan mislukt: ${e.message}`);
+  }
+}
+
+function rememberUnknown(id, naam, tekst) {
+  const list = readUnknown().filter((x) => x.id !== id);
+  list.push({ id, naam, tekst, op: new Date().toISOString() });
+  writeUnknown(list);
 }
 
 function parseRank(word) {
@@ -488,8 +516,8 @@ function guestAllowed(id, max = GUEST_MAX) {
   return "ok";
 }
 
-async function handleGuest(sock, m, jid, id, max) {
-  const check = guestAllowed(id, max);
+async function handleGuest(sock, m, jid, id, max, owner = false) {
+  const check = owner ? "ok" : guestAllowed(id, max);
   if (check === "stil") return;
   if (check !== "ok") {
     await sock.sendMessage(jid, { text: check }, { quoted: m });
@@ -506,7 +534,7 @@ async function handleGuest(sock, m, jid, id, max) {
     const res = await fetch(`http://127.0.0.1:${PORT}/api/gast`, {
       method: "POST",
       headers: { "content-type": "application/json", "X-Assistent-Bridge": TOKEN },
-      body: JSON.stringify({ tekst: text, naam: m.pushName || "huisgenoot" }),
+      body: JSON.stringify({ tekst: text, naam: m.pushName || "huisgenoot", eigenaar: owner }),
       signal: AbortSignal.timeout(180_000),
     });
     if (!res.ok) throw new Error(`bot gaf ${res.status}`);
@@ -543,6 +571,10 @@ async function handle(sock, m) {
         }, { quoted: m });
         return;
       }
+      // Ook voor jou is een groep "openbaar": je agenda, notities en uitgaven komen hier
+      // nooit langs. Daarvoor app je de bot privé. Je mag hier wel het rooster aanpassen.
+      await handleGuest(sock, m, jid, numbers[0], Infinity, true);
+      return;
     } else {
       const rang = rankOf(numbers);
       if (rang === "ZWART") return;
@@ -561,19 +593,8 @@ async function handle(sock, m) {
     }
     const who = numbers[0] || jidId(jid);
     say(`Bericht van onbekende afzender genegeerd: ${who}`);
-    if (!warned.has(who)) {
-      warned.add(who);
-      // Vraag de eigenaar (op WhatsApp) of deze persoon toegang krijgt.
-      if (connected && ALLOWED.length) {
-        pendingRank = { id: who, naam: m.pushName || "", tot: Date.now() + 1800_000 };
-        const preview = messageText(m).slice(0, 100);
-        await sock.sendMessage(`${ALLOWED[0]}@s.whatsapp.net`, {
-          text: `👤 ${m.pushName || "Onbekend"} (+${who}) stuurde me: "${preview || "(geen tekst)"}"\n\n` +
-            "Toegang geven? Antwoord met A, B, C, zwart of nee.\n" +
-            `A = ${RANKS.A.uitleg}, B = ${RANKS.B.uitleg}, C = ${RANKS.C.uitleg}.`,
-        });
-      }
-    }
+    // Niet meteen storen en niet antwoorden: de bot noemt nieuwe afzenders in het volgende ochtendbriefje.
+    rememberUnknown(who, m.pushName || "", messageText(m).slice(0, 100));
     return;
   }
 

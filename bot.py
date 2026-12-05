@@ -88,6 +88,7 @@ EXPENSES_FILE = DATA_DIR / "uitgaven.json"
 BREAKING_FILE = DATA_DIR / "breaking.json"
 OPEN_FILE = DATA_DIR / "open_eindjes.json"
 ROSTER_FILE = DATA_DIR / "huisrooster.json"
+WA_UNKNOWN_FILE = DATA_DIR / "whatsapp-onbekend.json"   # geschreven door de WhatsApp-brug
 TZ = ZoneInfo("Europe/Amsterdam")
 NEW_YORK = ZoneInfo("America/New_York")
 ARCHIVE_DAYS = 8          # zo lang blijven berichten in het archief
@@ -1479,9 +1480,26 @@ async def build_brief() -> str:
     return "\n\n".join(blocks + ["\n".join(lines), footer])
 
 
+def wa_unknown_text() -> str:
+    """Onbekenden die de bot sinds het vorige briefje appten (de brug houdt ze bij)."""
+    items = load_json(WA_UNKNOWN_FILE)
+    if not items:
+        return ""
+    lines = ["👤 <b>Nieuwe WhatsApp-afzenders</b>"]
+    for x in items[:10]:
+        naam = esc(str(x.get("naam") or "Onbekend"))
+        lines.append(f"• {naam} (+{esc(str(x.get('id', '')))}): \"{esc(str(x.get('tekst') or '')[:80])}\"")
+    lines.append("\nToegang geven? Stuur de bot op WhatsApp bijvoorbeeld: toegang "
+                 f"{esc(str(items[0].get('id', '')))} B (A, B, C of zwart).")
+    return "\n".join(lines)
+
+
 async def morning_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     brief = await build_brief()
-    await notify(context.bot, brief)
+    unknown = wa_unknown_text()
+    if unknown:
+        save_json(WA_UNKNOWN_FILE, [])
+    await notify(context.bot, brief + ("\n\n" + unknown if unknown else ""))
     if SPOKEN_BRIEF:
         await send_spoken(context.bot, ALLOWED_USER_ID, brief, push=True)
 
@@ -3106,7 +3124,8 @@ async def api_gast(request):
     if not text:
         return jres({"antwoorden": []})
     try:
-        answer = roster_command(text, name, owner=False)
+        owner = bool(body.get("eigenaar"))   # jij in een groep: rooster aanpassen mag, persoonlijke data niet
+        answer = roster_command(text, OWNER_NAME or name if owner else name, owner=owner)
         if answer is None:
             now = datetime.now(TZ)
             system = (f"{GUEST_PROMPT}\nHuidige datum en tijd: {fmt(now)}.\n"
