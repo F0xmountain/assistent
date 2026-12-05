@@ -3,6 +3,7 @@
 // Draait als "gekoppeld apparaat" van het prepaid-nummer (zoals WhatsApp Web).
 // Een bericht van jouw eigen nummer gaat naar de bot (127.0.0.1/api/chat),
 // het antwoord gaat terug naar WhatsApp. Berichten van anderen worden genegeerd.
+// In een groep reageert de bot alleen als jij hem met @ noemt of op hem reageert.
 //
 // Koppelen: zet WHATSAPP_NUMBER (het prepaid-nummer) in het instellingenbestand.
 // De brug stuurt dan een koppelcode naar je Telegram. Die vul je in op de
@@ -178,13 +179,47 @@ async function start() {
   });
 }
 
+function contextInfo(m) {
+  const c = m.message || {};
+  return (
+    c.extendedTextMessage?.contextInfo ||
+    c.imageMessage?.contextInfo ||
+    c.videoMessage?.contextInfo ||
+    {}
+  );
+}
+
+function jidId(j) {
+  return String(j || "").split("@")[0].split(":")[0];
+}
+
+// In een groep: is de bot met @ genoemd, of reageer je op een bericht van de bot?
+function addressesBot(sock, m) {
+  const me = [jidId(sock.user?.id), jidId(sock.user?.lid)].filter(Boolean);
+  const ctx = contextInfo(m);
+  const mentioned = (ctx.mentionedJid || []).some((j) => me.includes(jidId(j)));
+  const repliedToBot = ctx.participant && me.includes(jidId(ctx.participant));
+  return mentioned || repliedToBot;
+}
+
+// "@31612345678 hoe laat is het" -> "hoe laat is het"
+function stripMentions(text) {
+  return text.replace(/@\d{5,}\s*/g, "").trim();
+}
+
 async function handle(sock, m) {
   const jid = m.key.remoteJid || "";
   if (m.key.fromMe || !m.message) return;
-  if (jid.endsWith("@g.us") || jid === "status@broadcast" || jid.endsWith("@newsletter")) return;
+  if (jid === "status@broadcast" || jid.endsWith("@newsletter")) return;
+  const isGroup = jid.endsWith("@g.us");
 
   const numbers = senderNumbers(m.key);
-  if (!numbers.some((n) => ALLOWED.includes(n))) {
+  const allowed = numbers.some((n) => ALLOWED.includes(n));
+
+  if (isGroup) {
+    // In groepen luistert de bot alleen naar jou, en alleen als je hem aanspreekt.
+    if (!allowed || !addressesBot(sock, m)) return;
+  } else if (!allowed) {
     const who = numbers[0] || jid;
     say(`Bericht van onbekende afzender genegeerd: ${who}`);
     if (!warned.has(who)) {
@@ -198,7 +233,7 @@ async function handle(sock, m) {
     return;
   }
 
-  const text = messageText(m);
+  const text = isGroup ? stripMentions(messageText(m)) : messageText(m);
   await sock.readMessages([m.key]);
   if (!text) {
     await sock.sendMessage(jid, { text: "Via WhatsApp kan ik nu alleen tekst lezen. Foto's en spraak werken via Telegram." }, { quoted: m });
@@ -213,8 +248,10 @@ async function handle(sock, m) {
     replies = [`Er ging iets mis met de assistent (${e.message}). Telegram werkt mogelijk wel.`];
   }
   await sock.sendPresenceUpdate("paused", jid);
-  for (const r of replies.length ? replies : ["(geen antwoord)"]) {
-    await sock.sendMessage(jid, { text: toWhatsApp(r) });
+  const list = replies.length ? replies : ["(geen antwoord)"];
+  for (const [i, r] of list.entries()) {
+    // In een groep het eerste antwoord als reactie op jouw bericht, zodat duidelijk is waar het bij hoort.
+    await sock.sendMessage(jid, { text: toWhatsApp(r) }, isGroup && i === 0 ? { quoted: m } : undefined);
   }
 }
 
