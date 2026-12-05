@@ -43,6 +43,7 @@ Optionele instellingen in assistent.env:
 import asyncio
 import csv
 import hashlib
+import hmac
 import html
 import io
 import ipaddress
@@ -438,6 +439,7 @@ TTS_SETTING = (CONFIG.get("TTS_MODEL") or "auto").strip()
 TTS_VOICE = (CONFIG.get("TTS_VOICE") or "Kore").strip()
 WEB_PORT = int(CONFIG.get("WEB_PORT") or 8765)        # 0 = eigen app uit
 WEB_USERS = {u.strip().lower() for u in (CONFIG.get("WEB_USERS") or "").split(",") if u.strip()}
+BRIDGE_TOKEN = (CONFIG.get("WHATSAPP_BRIDGE_TOKEN") or "").strip()   # WhatsApp-brug op deze laptop
 GCAL_ID = (CONFIG.get("GOOGLE_CALENDAR_ID") or "").strip()
 GCAL_KEY_FILE = Path(CONFIG.get("GOOGLE_KEY_FILE") or "/etc/assistent/google-agenda.json")
 
@@ -2883,6 +2885,14 @@ def web_context():
 if web is not None:
     @web.middleware
     async def web_guard(request, handler):
+        # De WhatsApp-brug draait op deze laptop en mag alleen de chat gebruiken.
+        bridge = request.headers.get("X-Assistent-Bridge", "")
+        if bridge:
+            if (BRIDGE_TOKEN and request.path == "/api/chat"
+                    and hmac.compare_digest(bridge.encode(), BRIDGE_TOKEN.encode())):
+                return await handler(request)
+            log.warning("App: WhatsApp-brug geweigerd (verkeerde sleutel)")
+            return web.Response(status=403, text="Geen toegang")
         user = request.headers.get("Tailscale-User-Login", "")
         if not user or (WEB_USERS and user.lower() not in WEB_USERS):
             log.warning("App: toegang geweigerd (%s)", user or "geen Tailscale")

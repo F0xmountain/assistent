@@ -1,0 +1,11 @@
+{
+  "name": "assistent-whatsapp",
+  "private": true,
+  "type": "module",
+  "description": "WhatsApp-brug: stuurt WhatsApp-berichten door naar de assistent",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "baileys": "7.0.2",
+    "pino": "9.6.0"
+  }
+}
