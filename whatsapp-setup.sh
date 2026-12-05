@@ -74,7 +74,7 @@ AUTH=/opt/assistent/data/whatsapp-auth
 # (Een gekoppelde sessie heeft "me" in creds.json; "registered" staat na QR-koppelen op false.)
 if [[ -d "$AUTH" ]] && ! grep -q '"me" *:' "$AUTH/creds.json" 2>/dev/null; then
   systemctl stop assistent-whatsapp 2>/dev/null || true
-  rm -rf "$AUTH"
+  rm -rf "$AUTH" /opt/assistent/data/whatsapp-start.json
 fi
 install -m 644 "$DIR/assistent-whatsapp.service" /etc/systemd/system/assistent-whatsapp.service
 systemctl daemon-reload

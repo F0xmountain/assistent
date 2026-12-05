@@ -39,6 +39,67 @@ function digits(v) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// ---------- Opwarmen en nachtrust (minder kans op een blokkade) ----------
+// Opwarmen: de eerste 14 dagen na het koppelen hooguit 20 berichten per uur naar anderen
+// (groepen en gasten). Gesprekken met jou tellen niet mee.
+// Nachtrust: tussen 23:00 en 7:00 stuurt de bot niets naar groepen; dat wacht tot de ochtend.
+const START_FILE = env.WHATSAPP_START_FILE || "/opt/assistent/data/whatsapp-start.json";
+const WARMUP_DAYS = Number(env.WHATSAPP_OPWARM_DAGEN || 14);
+const WARMUP_PER_HOUR = Number(env.WHATSAPP_OPWARM_PER_UUR || 20);
+const NIGHT_FROM = 23;
+const NIGHT_TO = 7;
+let warmupSent = [];
+
+function linkedSince() {
+  try {
+    return JSON.parse(fs.readFileSync(START_FILE, "utf8")).sinds || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function markLinked() {
+  if (linkedSince()) return;
+  try {
+    fs.writeFileSync(START_FILE, JSON.stringify({ sinds: Date.now() }));
+  } catch (e) {
+    say(`Koppeldatum opslaan mislukt: ${e.message}`);
+  }
+}
+
+function amsterdamHour(d = new Date()) {
+  return Number(new Intl.DateTimeFormat("nl-NL", { timeZone: "Europe/Amsterdam", hour: "numeric", hourCycle: "h23" }).format(d));
+}
+
+function isNight(d = new Date()) {
+  const h = amsterdamHour(d);
+  return h >= NIGHT_FROM || h < NIGHT_TO;
+}
+
+function msUntilMorning() {
+  let ms = 0;
+  while (isNight(new Date(Date.now() + ms)) && ms < 9 * 3600_000) ms += 60_000;
+  return ms;
+}
+
+async function throttle(jid) {
+  if (jid.endsWith("@g.us") && isNight()) {
+    await sleep(msUntilMorning() + Math.random() * 20 * 60_000);   // ergens tussen 7:00 en 7:20
+  }
+  if (ALLOWED.length && jid === `${ALLOWED[0]}@s.whatsapp.net`) return;   // jij: geen limiet
+  const since = linkedSince();
+  if (!since || Date.now() - since > WARMUP_DAYS * 86400_000) return;
+  for (;;) {
+    const now = Date.now();
+    warmupSent = warmupSent.filter((t) => now - t < 3600_000);
+    if (warmupSent.length < WARMUP_PER_HOUR) {
+      warmupSent.push(now);
+      return;
+    }
+    await sleep(3600_000 - (now - warmupSent[0]) + 1000);
+  }
+}
+
 function humanDelay(text) {
   const typing = Math.min(String(text).length * 25, 3000) * (0.5 + Math.random() * 0.5);
   return Math.round(1500 + Math.random() * 1500 + typing);
@@ -133,6 +194,13 @@ function startPushServer() {
       const body = JSON.parse(raw || "{}");
       // Standaard naar jou; de bot mag ook naar een groep sturen (groepsherinneringen).
       const jid = typeof body.naar === "string" && body.naar.endsWith("@g.us") ? body.naar : `${ALLOWED[0]}@s.whatsapp.net`;
+      if (jid.endsWith("@g.us")) {
+        // Naar een groep: meteen "ok" zeggen en op de achtergrond sturen (nachtrust kan wachten).
+        done(200, "ingepland");
+        current.sendMessage(jid, { text: toWhatsApp(body.tekst || "") })
+          .catch((e) => say(`Groepsbericht mislukt: ${e.message}`));
+        return;
+      }
       if (body.spraak) {
         await sendVoice(jid, body.spraak);
       } else if (body.tekst) {
@@ -231,6 +299,7 @@ async function start() {
   // Zo lijkt de bot minder op een robot (kleinere kans op een blokkade).
   const rawSend = sock.sendMessage.bind(sock);
   sock.sendMessage = async (jid, content, options) => {
+    await throttle(jid);
     if (content?.text || content?.audio) {
       await sock.sendPresenceUpdate(content.audio ? "recording" : "composing", jid).catch(() => {});
       await sleep(humanDelay(content.text || ""));
@@ -249,6 +318,7 @@ async function start() {
     if (u.connection === "open") {
       connected = true;
       failures = 0;
+      markLinked();
       say("Verbonden met WhatsApp.");
       if (pairingAsked || qrSent) await telegram("✅ WhatsApp is gekoppeld. Stuur de assistent maar een appje.");
       pairingAsked = false;
@@ -517,6 +587,7 @@ function ownerAccessCommand(m) {
 //   "stuur naar Lange Leidse: wie heeft mijn fiets geleend?"
 //   "stuur rooster naar Lange Leidse"   -> zet het huisrooster in die groep
 //   "herinner Lange Leidse: elke dinsdag om 20:00 papier aan de straat" -> groepsherinnering
+//   "rooster in Lange Leidse aan" (of "... aan om 18:00", "... uit") -> rooster vanzelf bij elke nieuwe periode
 // De groepsnaam mag een deel van de naam zijn (hoofdletters maken niet uit).
 
 async function findGroup(sock, name) {
@@ -529,11 +600,12 @@ async function findGroup(sock, name) {
 
 async function ownerGroupCommand(sock, m) {
   const text = messageText(m);
+  const auto = text.match(/^\s*rooster\s+in\s+(?:de\s+groep\s+)?(.+?)\s+(aan|uit)(?:\s+om\s+(\d{1,2})(?:[:.]\d{2})?)?\s*[.!]?\s*$/i);
   const remind = text.match(/^\s*herinner\s+(?:de\s+groep\s+)?([^:]+?)\s*:\s*([\s\S]+)$/i);
   const roster = text.match(/^\s*stuur\s+(?:het\s+)?rooster\s+naar\s+(?:de\s+groep\s+)?(.+?)\s*[.!]?\s*$/i);
   const free = text.match(/^\s*(?:stuur|zeg|zet)\s+(?:naar|in)\s+(?:de\s+groep\s+)?([^:]+?)\s*:\s*([\s\S]+)$/i);
-  if (!roster && !free && !remind) return null;
-  const name = (remind || roster || free)[1];
+  if (!roster && !free && !remind && !auto) return null;
+  const name = (auto || remind || roster || free)[1];
   let found;
   try {
     found = await findGroup(sock, name);
@@ -545,6 +617,20 @@ async function ownerGroupCommand(sock, m) {
   if (!found.length) return null;
   if (found.length > 1) return `Meerdere groepen passen: ${found.map((g) => g.subject).join(", ")}. Wees iets preciezer.`;
   const group = found[0];
+  if (auto) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${PORT}/api/roostergroep`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "X-Assistent-Bridge": TOKEN },
+        body: JSON.stringify({ jid: group.id, naam: group.subject, aan: auto[2].toLowerCase() === "aan",
+          uur: auto[3] ? Number(auto[3]) : null }),
+        signal: AbortSignal.timeout(30_000),
+      });
+      return ((await res.json()).antwoorden || [])[0] || "Geen antwoord van de bot.";
+    } catch (e) {
+      return `Kon het niet instellen (${e.message}).`;
+    }
+  }
   if (remind) {
     try {
       const res = await fetch(`http://127.0.0.1:${PORT}/api/groepherinnering`, {
