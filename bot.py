@@ -1485,13 +1485,22 @@ def wa_unknown_text() -> str:
     items = load_json(WA_UNKNOWN_FILE)
     if not items:
         return ""
-    lines = ["👤 <b>Nieuwe WhatsApp-afzenders</b>"]
-    for x in items[:10]:
-        naam = esc(str(x.get("naam") or "Onbekend"))
-        lines.append(f"• {naam} (+{esc(str(x.get('id', '')))}): \"{esc(str(x.get('tekst') or '')[:80])}\"")
-    lines.append("\nToegang geven? Stuur de bot op WhatsApp bijvoorbeeld: toegang "
-                 f"{esc(str(items[0].get('id', '')))} B (A, B, C of zwart).")
-    return "\n".join(lines)
+    people = [x for x in items if not str(x.get("naam", "")).startswith(("🚫", "⚠️"))]
+    alerts = [x for x in items if x not in people]
+    lines = []
+    if people:
+        lines.append("👤 <b>Nieuwe WhatsApp-afzenders</b>")
+        for x in people[:10]:
+            naam = esc(str(x.get("naam") or "Onbekend"))
+            lines.append(f"• {naam} (+{esc(str(x.get('id', '')))}): \"{esc(str(x.get('tekst') or '')[:80])}\"")
+        lines.append("Toegang geven? Stuur de bot op WhatsApp bijvoorbeeld: toegang "
+                     f"{esc(str(people[0].get('id', '')))} B (A, B, C of zwart).")
+    if alerts:
+        lines.append("\n🛡️ <b>Spamfilter</b>")
+        for x in alerts[:10]:
+            who = str(x.get("id", ""))
+            lines.append(f"• {esc(str(x.get('naam')))}: {'+' if who.isdigit() else ''}{esc(who)} ({esc(str(x.get('tekst') or ''))})")
+    return "\n".join(lines).strip()
 
 
 async def morning_job(context: ContextTypes.DEFAULT_TYPE) -> None:

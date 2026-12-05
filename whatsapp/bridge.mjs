@@ -455,7 +455,12 @@ function writeUnknown(list) {
   }
 }
 
+const unknownSeen = new Map();   // id -> laatste keer opgeslagen (spam van onbekenden kost zo niets)
+
 function rememberUnknown(id, naam, tekst) {
+  const now = Date.now();
+  if (now - (unknownSeen.get(id + naam) || 0) < 600_000) return;
+  unknownSeen.set(id + naam, now);
   const list = readUnknown().filter((x) => x.id !== id);
   list.push({ id, naam, tekst, op: new Date().toISOString() });
   writeUnknown(list);
@@ -555,19 +560,58 @@ async function ownerGroupCommand(sock, m) {
 }
 
 // Mag deze gast nu iets vragen? Geeft "ok", "stil" (niets zeggen) of een tekst om één keer te sturen.
-function guestAllowed(id, max = GUEST_MAX) {
+// Spamfilter voor gasten (jij hebt er nooit last van):
+// - meer dan 5 berichten per minuut, of 3x dezelfde tekst binnen 10 minuten -> 24 uur genegeerd
+// - 3 keer zo'n blokkade -> automatisch rang zwart (voorgoed, terugdraaien met "toegang nummer weg")
+// - samen meer dan 20 gastberichten per minuut (massa-aanval) -> alle gasten 15 minuten stil
+// Blokkades zie je in je volgende ochtendbriefje en bij "toegang".
+const guestTexts = new Map();   // id -> [{t, tekst}]
+const guestStrikes = new Map();
+let allGuests = [];
+let guestsPausedUntil = 0;
+
+function blockGuest(id, reason) {
+  const now = Date.now();
+  guestBlockedUntil.set(id, now + 24 * 3600_000);
+  const strikes = (guestStrikes.get(id) || 0) + 1;
+  guestStrikes.set(id, strikes);
+  if (strikes >= 3) {
+    setRank(id, "ZWART", access[id]?.naam || "auto-blokkade");
+    rememberUnknown(id, "🚫 Voorgoed geblokkeerd", `${reason} (3e keer)`);
+  } else {
+    rememberUnknown(id, "🚫 24 uur geblokkeerd", reason);
+  }
+  say(`Gast ${id} geblokkeerd: ${reason}.`);
+}
+
+function guestAllowed(id, max = GUEST_MAX, text = "") {
   const now = Date.now();
   if (!id || BLOCKED.has(id) || max <= 0) return "stil";
+  if (guestsPausedUntil > now) return "stil";
   if ((guestBlockedUntil.get(id) || 0) > now) return "stil";
+
+  allGuests = allGuests.filter((t) => now - t < 60_000);
+  allGuests.push(now);
+  if (allGuests.length > 20) {
+    guestsPausedUntil = now + 15 * 60_000;
+    rememberUnknown("alle gasten", "⚠️ Spamgolf", "meer dan 20 gastberichten per minuut, gasten 15 min stil");
+    say("Spamgolf: alle gasten 15 minuten stil.");
+    return "stil";
+  }
+
   const recent = (guestRecent.get(id) || []).filter((t) => now - t < 60_000);
   recent.push(now);
   guestRecent.set(id, recent);
-  if (recent.length > 5) {
-    guestBlockedUntil.set(id, now + 24 * 3600_000);
-    say(`Gast ${id} 24 uur geblokkeerd (spam).`);
-    telegram(`🚫 ${id} stuurde te veel berichten en wordt 24 uur genegeerd.`);
-    return "Even pauze: te veel berichten achter elkaar. Ik reageer morgen weer.";
+  const norm = String(text).trim().toLowerCase();
+  const texts = (guestTexts.get(id) || []).filter((x) => now - x.t < 600_000);
+  texts.push({ t: now, tekst: norm });
+  guestTexts.set(id, texts);
+  const same = norm ? texts.filter((x) => x.tekst === norm).length : 0;
+  if (recent.length > 5 || same >= 3) {
+    blockGuest(id, recent.length > 5 ? "te veel berichten per minuut" : "steeds hetzelfde bericht");
+    return "Even pauze: te veel berichten. Ik reageer morgen weer.";
   }
+
   const day = new Date().toISOString().slice(0, 10);
   const d = guestDay.get(id)?.day === day ? guestDay.get(id) : { day, count: 0, warned: false };
   guestDay.set(id, d);
@@ -581,7 +625,7 @@ function guestAllowed(id, max = GUEST_MAX) {
 }
 
 async function handleGuest(sock, m, jid, id, max, owner = false) {
-  const check = owner ? "ok" : guestAllowed(id, max);
+  const check = owner ? "ok" : guestAllowed(id, max, messageText(m));
   if (check === "stil") return;
   if (check !== "ok") {
     await sock.sendMessage(jid, { text: check }, { quoted: m });
