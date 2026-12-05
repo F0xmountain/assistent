@@ -1,9 +1,10 @@
 // WhatsApp-brug voor de assistent.
 //
 // Draait als "gekoppeld apparaat" van het prepaid-nummer (zoals WhatsApp Web).
-// Een bericht van jouw eigen nummer gaat naar de bot (127.0.0.1/api/chat),
+// Een bericht van jouw eigen nummer (tekst, foto, spraak) gaat naar de bot (127.0.0.1/api/whatsapp),
 // het antwoord gaat terug naar WhatsApp. Berichten van anderen worden genegeerd.
 // In een groep reageert de bot alleen als jij hem met @ noemt of op hem reageert.
+// Meldingen van de bot (briefje, herinneringen) komen binnen op 127.0.0.1:8766/send.
 //
 // Koppelen: de brug stuurt een QR-code naar je Telegram. Scan die met de
 // telefoon met het prepaid-nummer: Instellingen > Gekoppelde apparaten >
@@ -12,9 +13,11 @@
 import makeWASocket, {
   Browsers,
   DisconnectReason,
+  downloadMediaMessage,
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
 } from "baileys";
+import http from "node:http";
 import pino from "pino";
 import QRCode from "qrcode";
 
@@ -23,6 +26,8 @@ const NUMBER = digits(env.WHATSAPP_NUMBER);              // prepaid-nummer van d
 const ALLOWED = (env.WHATSAPP_ALLOWED || "").split(",").map(digits).filter(Boolean);
 const TOKEN = env.WHATSAPP_BRIDGE_TOKEN || "";
 const PORT = Number(env.WEB_PORT || 8765);
+const PUSH_PORT = Number(env.WHATSAPP_PUSH_PORT || 8766);   // hier stuurt de bot meldingen heen
+const MAX_MEDIA = 7_000_000;
 const AUTH_DIR = env.WHATSAPP_AUTH_DIR || "/opt/assistent/data/whatsapp-auth";
 const log = pino({ level: env.WHATSAPP_LOG || "warn" });
 
@@ -79,16 +84,58 @@ function senderNumbers(key) {
     .map((j) => digits(j.split("@")[0].split(":")[0]));
 }
 
-async function askBot(text) {
-  const res = await fetch(`http://127.0.0.1:${PORT}/api/chat`, {
+// Stuur een bericht (tekst, foto of spraak) naar de bot en krijg antwoorden terug.
+async function askBot(body) {
+  const res = await fetch(`http://127.0.0.1:${PORT}/api/whatsapp`, {
     method: "POST",
     headers: { "content-type": "application/json", "X-Assistent-Bridge": TOKEN },
-    body: JSON.stringify({ tekst: text }),
-    signal: AbortSignal.timeout(180_000),
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(300_000),
   });
   if (!res.ok) throw new Error(`bot gaf ${res.status}`);
   const data = await res.json();
-  return data.antwoorden || [];
+  return { texts: data.antwoorden || [], voices: data.spraak || [] };
+}
+
+async function sendVoice(jid, b64, quoted) {
+  await current.sendMessage(
+    jid,
+    { audio: Buffer.from(b64, "base64"), mimetype: "audio/ogg; codecs=opus", ptt: true },
+    quoted ? { quoted } : undefined,
+  );
+}
+
+// Meldingen van de bot (briefje, herinneringen, nieuws) naar jouw eigen WhatsApp.
+let current = null;      // huidige verbinding
+let connected = false;
+
+function startPushServer() {
+  const server = http.createServer(async (req, res) => {
+    const done = (code, text) => { res.writeHead(code, { "content-type": "text/plain" }); res.end(text); };
+    if (req.method !== "POST" || req.url !== "/send") return done(404, "onbekend");
+    if (!TOKEN || req.headers["x-assistent-bridge"] !== TOKEN) return done(403, "geen toegang");
+    if (!connected || !current || !ALLOWED.length) return done(503, "WhatsApp niet verbonden");
+    let raw = "";
+    for await (const chunk of req) {
+      raw += chunk;
+      if (raw.length > 20_000_000) return done(413, "te groot");
+    }
+    try {
+      const body = JSON.parse(raw || "{}");
+      const jid = `${ALLOWED[0]}@s.whatsapp.net`;
+      if (body.spraak) {
+        await sendVoice(jid, body.spraak);
+      } else if (body.tekst) {
+        await current.sendMessage(jid, { text: toWhatsApp(body.tekst) });
+      }
+      done(200, "ok");
+    } catch (e) {
+      say(`Melding sturen mislukt: ${e.message}`);
+      done(500, "mislukt");
+    }
+  });
+  server.listen(PUSH_PORT, "127.0.0.1", () => say(`Meldingen-poort open op 127.0.0.1:${PUSH_PORT}.`));
+  server.on("error", (e) => say(`Meldingen-poort kon niet open: ${e.message}`));
 }
 
 const PAIRING = (env.WHATSAPP_PAIRING || "qr").toLowerCase();   // "qr" of "code"
@@ -168,6 +215,8 @@ async function start() {
     syncFullHistory: false,
   });
 
+  current = sock;
+  connected = false;
   sock.ev.on("creds.update", saveCreds);
 
   sock.ev.on("connection.update", async (u) => {
@@ -176,6 +225,7 @@ async function start() {
       else await sendQr(u.qr);
     }
     if (u.connection === "open") {
+      connected = true;
       failures = 0;
       say("Verbonden met WhatsApp.");
       if (pairingAsked || qrSent) await telegram("✅ WhatsApp is gekoppeld. Stuur de assistent maar een appje.");
@@ -183,6 +233,7 @@ async function start() {
       qrSent = 0;
     }
     if (u.connection === "close") {
+      connected = false;
       const code = u.lastDisconnect?.error?.output?.statusCode;
       if (code === DisconnectReason.loggedOut) {
         say("Uitgelogd door WhatsApp.");
@@ -225,6 +276,8 @@ function contextInfo(m) {
     c.extendedTextMessage?.contextInfo ||
     c.imageMessage?.contextInfo ||
     c.videoMessage?.contextInfo ||
+    c.audioMessage?.contextInfo ||
+    c.documentMessage?.contextInfo ||
     {}
   );
 }
@@ -273,26 +326,51 @@ async function handle(sock, m) {
     return;
   }
 
+  const c = m.message;
   const text = isGroup ? stripMentions(messageText(m)) : messageText(m);
+  const image = c.imageMessage || (c.documentMessage?.mimetype?.startsWith("image/") ? c.documentMessage : null);
+  const audio = c.audioMessage;
   await sock.readMessages([m.key]);
-  if (!text) {
-    await sock.sendMessage(jid, { text: "Via WhatsApp kan ik nu alleen tekst lezen. Foto's en spraak werken via Telegram." }, { quoted: m });
+
+  let body;
+  if (image || audio) {
+    const media = image || audio;
+    if (Number(media.fileLength || 0) > MAX_MEDIA) {
+      await sock.sendMessage(jid, { text: "Dat bestand is te groot (max 7 MB)." }, { quoted: m });
+      return;
+    }
+    let data;
+    try {
+      data = await downloadMediaMessage(m, "buffer", {}, { logger: log, reuploadRequest: sock.updateMediaMessage });
+    } catch (e) {
+      await sock.sendMessage(jid, { text: `Kon het bestand niet ophalen (${e.message}).` }, { quoted: m });
+      return;
+    }
+    body = image
+      ? { soort: "foto", tekst: text, mime: image.mimetype || "image/jpeg", data: data.toString("base64") }
+      : { soort: "spraak", mime: (audio.mimetype || "audio/ogg").split(";")[0], seconden: audio.seconds || 0,
+          data: data.toString("base64") };
+  } else if (text) {
+    body = { soort: "tekst", tekst: text };
+  } else {
+    await sock.sendMessage(jid, { text: "Ik kan tekst, foto's en spraakberichten verwerken." }, { quoted: m });
     return;
   }
 
-  await sock.sendPresenceUpdate("composing", jid);
-  let replies;
+  await sock.sendPresenceUpdate(audio ? "recording" : "composing", jid);
+  let out;
   try {
-    replies = await askBot(text);
+    out = await askBot(body);
   } catch (e) {
-    replies = [`Er ging iets mis met de assistent (${e.message}). Telegram werkt mogelijk wel.`];
+    out = { texts: [`Er ging iets mis met de assistent (${e.message}). Telegram werkt mogelijk wel.`], voices: [] };
   }
   await sock.sendPresenceUpdate("paused", jid);
-  const list = replies.length ? replies : ["(geen antwoord)"];
-  for (const [i, r] of list.entries()) {
+  const texts = out.texts.length || out.voices.length ? out.texts : ["(geen antwoord)"];
+  for (const [i, r] of texts.entries()) {
     // In een groep het eerste antwoord als reactie op jouw bericht, zodat duidelijk is waar het bij hoort.
     await sock.sendMessage(jid, { text: toWhatsApp(r) }, isGroup && i === 0 ? { quoted: m } : undefined);
   }
+  for (const v of out.voices) await sendVoice(jid, v);
 }
 
 function fatal(e) {
@@ -300,4 +378,5 @@ function fatal(e) {
   process.exit(1);
 }
 
+startPushServer();
 start().catch(fatal);
