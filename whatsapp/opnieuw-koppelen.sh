@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Vergeet de oude WhatsApp-koppeling en vraag een nieuwe koppelcode aan.
+# Vergeet de oude WhatsApp-koppeling en toon een nieuwe QR-code (hier én in Telegram).
 # Gebruik: sudo bash /opt/assistent/whatsapp/opnieuw-koppelen.sh
 set -euo pipefail
 if [[ $EUID -ne 0 ]]; then
@@ -9,4 +9,5 @@ fi
 systemctl stop assistent-whatsapp
 rm -rf /opt/assistent/data/whatsapp-auth
 systemctl start assistent-whatsapp
-echo "Je krijgt zo een nieuwe QR-code in Telegram."
+echo "Zo verschijnt de QR-code hieronder (en in Telegram). Klaar? Druk Ctrl+C."
+journalctl -u assistent-whatsapp -f -o cat -n 0

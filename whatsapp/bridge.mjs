@@ -17,6 +17,7 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
 } from "baileys";
+import fs from "node:fs";
 import http from "node:http";
 import pino from "pino";
 import QRCode from "qrcode";
@@ -142,7 +143,7 @@ const PAIRING = (env.WHATSAPP_PAIRING || "qr").toLowerCase();   // "qr" of "code
 let qrSent = 0;
 
 // Koppelen met QR: stuur de QR-code als foto naar Telegram. WhatsApp ververst
-// de code elke ~20 seconden; we sturen er hooguit 6 en daarna pas na herstart.
+// de code elke minuut; we sturen er hooguit 6 en daarna pas na herstart.
 async function sendQr(qr) {
   if (qrSent >= 6) {
     if (qrSent++ === 6) {
@@ -151,7 +152,9 @@ async function sendQr(qr) {
     return;
   }
   qrSent += 1;
-  say("Nieuwe QR-code naar Telegram gestuurd.");
+  // Ook in de terminal: journalctl -u assistent-whatsapp -f -o cat
+  console.log(`\nQR-code ${qrSent} van 6 (1 minuut geldig). Scan met WhatsApp > Gekoppelde apparaten:\n`
+    + (await QRCode.toString(qr, { type: "terminal", small: true })));
   if (!env.TELEGRAM_TOKEN || !env.ALLOWED_USER_ID) {
     say("Geen Telegram-gegevens; QR alleen hier:\n" + (await QRCode.toString(qr, { type: "terminal", small: true })));
     return;
@@ -161,7 +164,7 @@ async function sendQr(qr) {
     const form = new FormData();
     form.append("chat_id", String(env.ALLOWED_USER_ID));
     form.append("caption",
-      `📱 WhatsApp koppelen (code ${qrSent} van 6, geldig ±20 seconden).\n\n` +
+      `📱 WhatsApp koppelen (code ${qrSent} van 6, geldig ±1 minuut).\n\n` +
       "Op de telefoon met het prepaid-nummer: WhatsApp > Instellingen > " +
       "Gekoppelde apparaten > Apparaat koppelen. Scan deze code.");
     form.append("photo", new Blob([png], { type: "image/png" }), "qr.png");
@@ -211,6 +214,7 @@ async function start() {
     version,
     logger: log,
     browser: Browsers.ubuntu("Assistent"),
+    qrTimeout: 60_000,            // elke QR-code een minuut geldig, niet 20 seconden
     markOnlineOnConnect: false,   // anders krijg je op je telefoon geen meldingen meer
     syncFullHistory: false,
   });
@@ -300,6 +304,96 @@ function stripMentions(text) {
   return text.replace(/@\d{5,}\s*/g, "").trim();
 }
 
+// ---------- Huisgenoten (gasten) ----------
+// In een groep die jij met "@bot huisgroep aan" aanzet, mogen huisgenoten vragen stellen
+// over het huisrooster en algemene dingen. Ze zien niets van jouw agenda, notities of uitgaven.
+// Bescherming: max WHATSAPP_GAST_MAX vragen per persoon per dag, en wie spamt
+// (meer dan 5 berichten per minuut) wordt 24 uur genegeerd. WHATSAPP_BLOKKEER = vaste blokkade.
+
+const GROUPS_FILE = env.WHATSAPP_GROUPS_FILE || "/opt/assistent/data/whatsapp-huisgroepen.json";
+const GUEST_MAX = Number(env.WHATSAPP_GAST_MAX || 20);
+const BLOCKED = new Set((env.WHATSAPP_BLOKKEER || "").split(",").map(digits).filter(Boolean));
+const houseGroups = new Set(loadGroups());
+const guestDay = new Map();      // id -> {day, count, warned}
+const guestRecent = new Map();   // id -> [tijdstippen]
+const guestBlockedUntil = new Map();
+
+function loadGroups() {
+  try {
+    return JSON.parse(fs.readFileSync(GROUPS_FILE, "utf8"));
+  } catch {
+    return [];
+  }
+}
+
+async function setHouseGroup(jid, on) {
+  if (on) houseGroups.add(jid);
+  else houseGroups.delete(jid);
+  try {
+    fs.writeFileSync(GROUPS_FILE, JSON.stringify([...houseGroups]));
+  } catch (e) {
+    say(`Huisgroepen opslaan mislukt: ${e.message}`);
+  }
+}
+
+// Mag deze gast nu iets vragen? Geeft "ok", "stil" (niets zeggen) of een tekst om één keer te sturen.
+function guestAllowed(id) {
+  const now = Date.now();
+  if (!id || BLOCKED.has(id)) return "stil";
+  if ((guestBlockedUntil.get(id) || 0) > now) return "stil";
+  const recent = (guestRecent.get(id) || []).filter((t) => now - t < 60_000);
+  recent.push(now);
+  guestRecent.set(id, recent);
+  if (recent.length > 5) {
+    guestBlockedUntil.set(id, now + 24 * 3600_000);
+    say(`Gast ${id} 24 uur geblokkeerd (spam).`);
+    telegram(`🚫 Huisgenoot ${id} stuurde te veel berichten en wordt 24 uur genegeerd.`);
+    return "Even pauze: te veel berichten achter elkaar. Ik reageer morgen weer.";
+  }
+  const day = new Date().toISOString().slice(0, 10);
+  const d = guestDay.get(id)?.day === day ? guestDay.get(id) : { day, count: 0, warned: false };
+  guestDay.set(id, d);
+  if (d.count >= GUEST_MAX) {
+    if (d.warned) return "stil";
+    d.warned = true;
+    return `Je hebt vandaag al ${GUEST_MAX} vragen gesteld. Morgen weer!`;
+  }
+  d.count += 1;
+  return "ok";
+}
+
+async function handleGuest(sock, m, jid, id) {
+  const check = guestAllowed(id);
+  if (check === "stil") return;
+  if (check !== "ok") {
+    await sock.sendMessage(jid, { text: check }, { quoted: m });
+    return;
+  }
+  const text = stripMentions(messageText(m)).slice(0, 1000);
+  if (!text) {
+    await sock.sendMessage(jid, { text: "Stuur me je vraag als tekst, met @ ervoor." }, { quoted: m });
+    return;
+  }
+  await sock.sendPresenceUpdate("composing", jid);
+  let answers;
+  try {
+    const res = await fetch(`http://127.0.0.1:${PORT}/api/gast`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Assistent-Bridge": TOKEN },
+      body: JSON.stringify({ tekst: text, naam: m.pushName || "huisgenoot" }),
+      signal: AbortSignal.timeout(180_000),
+    });
+    if (!res.ok) throw new Error(`bot gaf ${res.status}`);
+    answers = (await res.json()).antwoorden || [];
+  } catch (e) {
+    answers = [`Er ging iets mis (${e.message}).`];
+  }
+  await sock.sendPresenceUpdate("paused", jid);
+  for (const [i, a] of answers.entries()) {
+    await sock.sendMessage(jid, { text: toWhatsApp(a) }, i === 0 ? { quoted: m } : undefined);
+  }
+}
+
 async function handle(sock, m) {
   const jid = m.key.remoteJid || "";
   if (m.key.fromMe || !m.message) return;
@@ -310,8 +404,23 @@ async function handle(sock, m) {
   const allowed = numbers.some((n) => ALLOWED.includes(n));
 
   if (isGroup) {
-    // In groepen luistert de bot alleen naar jou, en alleen als je hem aanspreekt.
-    if (!allowed || !addressesBot(sock, m)) return;
+    // In groepen reageert de bot alleen als hij aangesproken wordt (@ of reactie op hem).
+    if (!addressesBot(sock, m)) return;
+    if (allowed) {
+      const cmd = stripMentions(messageText(m)).toLowerCase().match(/^huisgroep\s+(aan|uit)[.!]?$/);
+      if (cmd) {
+        await setHouseGroup(jid, cmd[1] === "aan");
+        await sock.sendMessage(jid, {
+          text: cmd[1] === "aan"
+            ? "🏠 Huisgroep aan. Iedereen hier kan me met @ vragen stellen, bijvoorbeeld \"wie doet deze week de keuken?\" of \"keuken gedaan\"."
+            : "Huisgroep uit. Ik reageer hier weer alleen op de eigenaar.",
+        }, { quoted: m });
+        return;
+      }
+    } else {
+      if (houseGroups.has(jid)) await handleGuest(sock, m, jid, numbers[0] || jidId(m.key.participant));
+      return;
+    }
   } else if (!allowed) {
     const who = numbers[0] || jid;
     say(`Bericht van onbekende afzender genegeerd: ${who}`);
