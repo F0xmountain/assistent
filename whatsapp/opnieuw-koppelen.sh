@@ -9,4 +9,4 @@ fi
 systemctl stop assistent-whatsapp
 rm -rf /opt/assistent/data/whatsapp-auth
 systemctl start assistent-whatsapp
-echo "Je krijgt zo een nieuwe koppelcode in Telegram."
+echo "Je krijgt zo een nieuwe QR-code in Telegram."
