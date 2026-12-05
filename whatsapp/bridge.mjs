@@ -37,6 +37,13 @@ function digits(v) {
   return String(v || "").replace(/\D/g, "").replace(/^00/, "");
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function humanDelay(text) {
+  const typing = Math.min(String(text).length * 25, 3000) * (0.5 + Math.random() * 0.5);
+  return Math.round(1500 + Math.random() * 1500 + typing);
+}
+
 function say(text) {
   console.log(`[whatsapp] ${text}`);
 }
@@ -219,6 +226,16 @@ async function start() {
     syncFullHistory: false,
   });
 
+  // Elk bericht eerst even "typen": willekeurig 1,5 tot ~6 seconden, langer bij lange tekst.
+  // Zo lijkt de bot minder op een robot (kleinere kans op een blokkade).
+  const rawSend = sock.sendMessage.bind(sock);
+  sock.sendMessage = async (jid, content, options) => {
+    if (content?.text || content?.audio) {
+      await sock.sendPresenceUpdate(content.audio ? "recording" : "composing", jid).catch(() => {});
+      await sleep(humanDelay(content.text || ""));
+    }
+    return rawSend(jid, content, options);
+  };
   current = sock;
   connected = false;
   sock.ev.on("creds.update", saveCreds);
@@ -490,6 +507,53 @@ function ownerAccessCommand(m) {
     `✅ +${id} heeft nu rang ${rang === "ZWART" ? "zwart" : rang}${a[3] ? ` voor ${a[3]} dagen` : ""}.`;
 }
 
+// ---------- Vanuit je privéchat iets in een groep zetten ----------
+//   "stuur naar Lange Leidse: wie heeft mijn fiets geleend?"
+//   "stuur rooster naar Lange Leidse"   -> zet het huisrooster in die groep
+// De groepsnaam mag een deel van de naam zijn (hoofdletters maken niet uit).
+
+async function findGroup(sock, name) {
+  const groups = Object.values(await sock.groupFetchAllParticipating());
+  const want = name.trim().toLowerCase();
+  const exact = groups.filter((g) => (g.subject || "").toLowerCase() === want);
+  const partial = groups.filter((g) => (g.subject || "").toLowerCase().includes(want));
+  return exact.length ? exact : partial;
+}
+
+async function ownerGroupCommand(sock, m) {
+  const text = messageText(m);
+  const roster = text.match(/^\s*stuur\s+(?:het\s+)?rooster\s+naar\s+(?:de\s+groep\s+)?(.+?)\s*[.!]?\s*$/i);
+  const free = text.match(/^\s*(?:stuur|zeg|zet)\s+(?:naar|in)\s+(?:de\s+groep\s+)?([^:]+?)\s*:\s*([\s\S]+)$/i);
+  if (!roster && !free) return null;
+  const name = (roster || free)[1];
+  let found;
+  try {
+    found = await findGroup(sock, name);
+  } catch (e) {
+    return `Kon de groepen niet ophalen (${e.message}).`;
+  }
+  if (!found.length) return `Geen groep gevonden met "${name}".`;
+  if (found.length > 1) return `Meerdere groepen passen: ${found.map((g) => g.subject).join(", ")}. Wees iets preciezer.`;
+  const group = found[0];
+  let body = free ? free[2].trim() : "";
+  if (roster) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${PORT}/api/gast`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "X-Assistent-Bridge": TOKEN },
+        body: JSON.stringify({ tekst: "rooster", naam: "", eigenaar: true }),
+        signal: AbortSignal.timeout(60_000),
+      });
+      body = ((await res.json()).antwoorden || [])[0] || "";
+    } catch (e) {
+      return `Kon het rooster niet ophalen (${e.message}).`;
+    }
+  }
+  if (!body) return "Er staat niets om te sturen.";
+  await sock.sendMessage(group.id, { text: toWhatsApp(body) });
+  return `✅ Gestuurd naar ${group.subject}.`;
+}
+
 // Mag deze gast nu iets vragen? Geeft "ok", "stil" (niets zeggen) of een tekst om één keer te sturen.
 function guestAllowed(id, max = GUEST_MAX) {
   const now = Date.now();
@@ -598,9 +662,9 @@ async function handle(sock, m) {
     return;
   }
 
-  // Jouw eigen beheerberichten (toegang, contact delen) handelt de brug zelf af.
+  // Jouw eigen beheerberichten (toegang, contact delen, naar groep sturen) handelt de brug zelf af.
   if (!isGroup) {
-    const reply = ownerAccessCommand(m);
+    const reply = (await ownerGroupCommand(sock, m)) || ownerAccessCommand(m);
     if (reply) {
       await sock.sendMessage(jid, { text: reply });
       return;
