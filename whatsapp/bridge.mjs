@@ -131,7 +131,8 @@ function startPushServer() {
     }
     try {
       const body = JSON.parse(raw || "{}");
-      const jid = `${ALLOWED[0]}@s.whatsapp.net`;
+      // Standaard naar jou; de bot mag ook naar een groep sturen (groepsherinneringen).
+      const jid = typeof body.naar === "string" && body.naar.endsWith("@g.us") ? body.naar : `${ALLOWED[0]}@s.whatsapp.net`;
       if (body.spraak) {
         await sendVoice(jid, body.spraak);
       } else if (body.tekst) {
@@ -515,6 +516,7 @@ function ownerAccessCommand(m) {
 // ---------- Vanuit je privéchat iets in een groep zetten ----------
 //   "stuur naar Lange Leidse: wie heeft mijn fiets geleend?"
 //   "stuur rooster naar Lange Leidse"   -> zet het huisrooster in die groep
+//   "herinner Lange Leidse: elke dinsdag om 20:00 papier aan de straat" -> groepsherinnering
 // De groepsnaam mag een deel van de naam zijn (hoofdletters maken niet uit).
 
 async function findGroup(sock, name) {
@@ -527,19 +529,35 @@ async function findGroup(sock, name) {
 
 async function ownerGroupCommand(sock, m) {
   const text = messageText(m);
+  const remind = text.match(/^\s*herinner\s+(?:de\s+groep\s+)?([^:]+?)\s*:\s*([\s\S]+)$/i);
   const roster = text.match(/^\s*stuur\s+(?:het\s+)?rooster\s+naar\s+(?:de\s+groep\s+)?(.+?)\s*[.!]?\s*$/i);
   const free = text.match(/^\s*(?:stuur|zeg|zet)\s+(?:naar|in)\s+(?:de\s+groep\s+)?([^:]+?)\s*:\s*([\s\S]+)$/i);
-  if (!roster && !free) return null;
-  const name = (roster || free)[1];
+  if (!roster && !free && !remind) return null;
+  const name = (remind || roster || free)[1];
   let found;
   try {
     found = await findGroup(sock, name);
   } catch (e) {
     return `Kon de groepen niet ophalen (${e.message}).`;
   }
-  if (!found.length) return `Geen groep gevonden met "${name}".`;
+  // Geen groep met die naam? Dan was het een gewoon bericht ("herinner me morgen: ...",
+  // "zet in mijn agenda: ...") en gaat het naar de bot.
+  if (!found.length) return null;
   if (found.length > 1) return `Meerdere groepen passen: ${found.map((g) => g.subject).join(", ")}. Wees iets preciezer.`;
   const group = found[0];
+  if (remind) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${PORT}/api/groepherinnering`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "X-Assistent-Bridge": TOKEN },
+        body: JSON.stringify({ jid: group.id, naam: group.subject, tekst: remind[2].trim() }),
+        signal: AbortSignal.timeout(120_000),
+      });
+      return ((await res.json()).antwoorden || [])[0] || "Geen antwoord van de bot.";
+    } catch (e) {
+      return `Kon de herinnering niet zetten (${e.message}).`;
+    }
+  }
   let body = free ? free[2].trim() : "";
   if (roster) {
     try {

@@ -670,11 +670,13 @@ async def send_html(bot, chat_id: int, text: str) -> None:
             await bot.send_message(chat_id=chat_id, text=strip_tags(chunk))
 
 
-async def wa_send(text: str = "", voice: bytes = None) -> bool:
-    """Stuur iets naar je eigen WhatsApp via de brug. True als het gelukt is."""
-    if not BRIDGE_TOKEN or WA_MELDINGEN not in ("whatsapp", "beide"):
+async def wa_send(text: str = "", voice: bytes = None, naar: str = "") -> bool:
+    """Stuur iets naar je eigen WhatsApp (of naar een groep) via de brug. True als het gelukt is."""
+    if not BRIDGE_TOKEN or (not naar and WA_MELDINGEN not in ("whatsapp", "beide")):
         return False
     body = {"tekst": text}
+    if naar:
+        body["naar"] = naar
     if voice:
         body["spraak"] = base64.b64encode(voice).decode()
     try:
@@ -1888,15 +1890,21 @@ def describe_repeat(rep: dict) -> str:
 
 
 def describe(r: dict) -> str:
+    group = f"[{r['groep']['naam']}] " if r.get("groep") else ""
     if r.get("repeat"):
-        return f"🔁 {describe_repeat(r['repeat'])}"
-    return fmt(datetime.fromisoformat(r["due"]))
+        return f"{group}🔁 {describe_repeat(r['repeat'])}"
+    return group + fmt(datetime.fromisoformat(r["due"]))
 
 
 async def fire_reminder(context: ContextTypes.DEFAULT_TYPE) -> None:
     r = context.job.data
 
     async def say(text: str) -> None:
+        if r.get("groep"):   # herinnering voor een WhatsApp-groep
+            if not await wa_send(f"⏰ {r['text']}", naar=r["groep"]["jid"]):
+                await notify(context.bot, esc(f"⚠️ Groepsherinnering voor {r['groep']['naam']} niet verstuurd "
+                                              f"(WhatsApp niet bereikbaar): {r['text']}"))
+            return
         if r["chat_id"] == ALLOWED_USER_ID:
             await notify(context.bot, esc(text))
         else:
@@ -1925,13 +1933,15 @@ def schedule(app: Application, r: dict, when=None) -> None:
         app.job_queue.run_monthly(fire_reminder, when=clock, day=rep["day"], data=r, name=name)
 
 
-def create_reminder(app: Application, chat_id: int, text: str, due=None, repeat=None) -> dict:
+def create_reminder(app: Application, chat_id: int, text: str, due=None, repeat=None, group: dict = None) -> dict:
     reminders = load_json(REMINDERS_FILE)
     r = {
         "id": max((x["id"] for x in reminders), default=0) + 1,
         "chat_id": chat_id,
         "text": text.strip(),
     }
+    if group:
+        r["groep"] = group   # {"jid": ..., "naam": ...}
     if repeat:
         r["repeat"] = repeat
     else:
@@ -2995,7 +3005,7 @@ if web is not None:
         # De WhatsApp-brug draait op deze laptop en mag alleen de chat gebruiken.
         bridge = request.headers.get("X-Assistent-Bridge", "")
         if bridge:
-            if (BRIDGE_TOKEN and request.path in ("/api/chat", "/api/whatsapp", "/api/gast")
+            if (BRIDGE_TOKEN and request.path in ("/api/chat", "/api/whatsapp", "/api/gast", "/api/groepherinnering")
                     and hmac.compare_digest(bridge.encode(), BRIDGE_TOKEN.encode())):
                 return await handler(request)
             log.warning("App: WhatsApp-brug geweigerd (verkeerde sleutel)")
@@ -3159,6 +3169,27 @@ async def api_gast(request):
     return jres({"antwoorden": [answer]})
 
 
+async def api_groepherinnering(request):
+    """Herinnering voor een WhatsApp-groep, ingesteld door de eigenaar via de brug."""
+    body = await request.json()
+    jid = str(body.get("jid") or "")
+    naam = str(body.get("naam") or "groep")[:60]
+    text = str(body.get("tekst") or "").strip()[:500]
+    if not jid.endswith("@g.us") or not text:
+        return jres({"antwoorden": ["Gebruik: herinner Lange Leidse: elke dinsdag om 20:00 papier aan de straat"]})
+    try:
+        found = await extract_reminder(text if REMINDER_HINT.search(text) else "herinner me " + text)
+    except Exception as exc:
+        return jres({"antwoorden": [f"Kon de herinnering niet lezen ({short_reason(exc)})."]})
+    if not found:
+        return jres({"antwoorden": ["Ik snap niet wanneer. Bijvoorbeeld: herinner Lange Leidse: "
+                                    "elke dinsdag om 20:00 papier aan de straat"]})
+    r = create_reminder(_web_app_ref["app"], ALLOWED_USER_ID, found["text"], due=found.get("due"),
+                        repeat=found.get("repeat"), group={"jid": jid, "naam": naam})
+    return jres({"antwoorden": [f"✅ Groepsherinnering gezet: {describe(r)}: {r['text']}\n"
+                                "(Alles zien: lijst. Weghalen: verwijder nummer.)"]})
+
+
 async def api_agenda(request):
     if not gcal_enabled():
         return jres({"aan": False, "items": []})
@@ -3317,6 +3348,7 @@ async def start_web(tg_app: Application) -> None:
     webapp.router.add_post("/api/chat", api_chat)
     webapp.router.add_post("/api/whatsapp", api_whatsapp)
     webapp.router.add_post("/api/gast", api_gast)
+    webapp.router.add_post("/api/groepherinnering", api_groepherinnering)
     webapp.router.add_get("/api/agenda", api_agenda)
     webapp.router.add_post("/api/agenda/weg", api_agenda_weg)
     webapp.router.add_get("/api/lijsten", api_lijsten)
