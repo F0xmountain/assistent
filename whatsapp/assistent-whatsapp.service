@@ -1,0 +1,28 @@
+[Unit]
+Description=WhatsApp-brug voor de assistent
+After=network-online.target assistent.service
+Wants=network-online.target
+
+[Service]
+User=assistent
+Group=assistent
+EnvironmentFile=/etc/assistent/assistent.env
+WorkingDirectory=/opt/assistent/whatsapp
+ExecStart=/usr/bin/node /opt/assistent/whatsapp/bridge.mjs
+Restart=on-failure
+RestartSec=30
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/assistent/data
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
