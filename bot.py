@@ -358,7 +358,7 @@ HELP_TEXT = (
     "/versie: draait de nieuwste versie?\n"
     "/reset: vergeet het gesprek tot nu toe\n\n"
     "Huisrooster: 'rooster', 'rooster taken: keuken, badkamer', 'rooster mensen: Bas, Jan', "
-    "'keuken gedaan'. In WhatsApp-groep: '@bot huisgroep aan' laat huisgenoten meedoen."
+    "'rooster om de week', 'rooster start volgende week', 'rooster schuif', 'keuken gedaan'. In WhatsApp-groep: '@bot huisgroep aan' laat huisgenoten meedoen."
 )
 
 BOT_COMMANDS = [
@@ -3612,6 +3612,15 @@ async def ask_gemini(chat_id: int, question: str) -> str:
             )
         )
 
+    if re.search(r"herinner", question, re.IGNORECASE):
+        items = sorted_reminders()
+        system += (
+            " Actieve herinneringen van je eigenaar (bron: de bot zelf, nummers zoals bij /lijst). "
+            "Noem ze als ernaar gevraagd wordt; verwijderen kan met /verwijder nummer:\n"
+            + ("\n".join(f"{i}. {describe(r)}: {r['text']}" for i, r in enumerate(items, start=1))
+               or "Er staan geen herinneringen.")
+        )
+
     notes = matching_notes(question)
     if notes:
         system += (
@@ -3664,9 +3673,11 @@ HELP_QUESTION = re.compile(r"\b(commando'?s?|commands?|wat kan je|wat kun je|hul
 
 
 # ---------- Huisrooster ----------
-# Gedeeld takenrooster voor het huis. Elke week schuift iedereen een taak door.
-# Instellen: "rooster taken: keuken, badkamer, vuilnis" en "rooster mensen: Bas, Jan, Piet".
-# Afvinken: "keuken gedaan" of "gedaan keuken". Bekijken: "rooster".
+# Gedeeld takenrooster voor het huis. Elke periode (1 of meer weken) schuift iedereen een taak door.
+# Instellen: "rooster taken: keuken, badkamer, vuilnis", "rooster mensen: Bas, Jan, Piet",
+# "rooster om de week" (of "rooster elke week", "rooster elke 3 weken"),
+# "rooster start volgende week" (wanneer een nieuwe periode begint) en "rooster schuif"
+# (iedereen een taak opschuiven). Afvinken: "keuken gedaan". Bekijken: "rooster".
 
 ROSTER_EPOCH = date(2024, 1, 1)   # een maandag; telt de weken door, ook over de jaargrens
 ROSTER_RE = re.compile(r"^\s*(rooster\b.*|gedaan\s+.+|.+?\s+gedaan[.!]?)\s*$", re.IGNORECASE | re.DOTALL)
@@ -3678,7 +3689,8 @@ def load_roster() -> dict:
     except (OSError, ValueError):
         data = {}
     return {"taken": data.get("taken") or [], "mensen": data.get("mensen") or [],
-            "gedaan": data.get("gedaan") or {}}
+            "gedaan": data.get("gedaan") or {}, "weken": int(data.get("weken") or 1),
+            "start": data.get("start") or ROSTER_EPOCH.isoformat(), "schuif": int(data.get("schuif") or 0)}
 
 
 def save_roster(data: dict) -> None:
@@ -3689,30 +3701,43 @@ def week_start(d: date) -> date:
     return d - timedelta(days=d.weekday())
 
 
+def period_index(data: dict, d: date) -> int:
+    start = date.fromisoformat(data["start"])
+    return ((week_start(d) - start).days // 7) // data["weken"]
+
+
+def period_start(data: dict, d: date) -> date:
+    return date.fromisoformat(data["start"]) + timedelta(weeks=period_index(data, d) * data["weken"])
+
+
 def roster_week(data: dict, monday: date) -> list[tuple[str, str]]:
-    """(taak, wie) voor de week die op deze maandag begint."""
+    """(taak, wie) voor de periode waar deze maandag in valt."""
     people, tasks = data["mensen"], data["taken"]
     if not people or not tasks:
         return []
-    n = (monday - ROSTER_EPOCH).days // 7
+    n = period_index(data, monday) + data["schuif"]
     return [(task, people[(i + n) % len(people)]) for i, task in enumerate(tasks)]
 
 
-def roster_text(weeks: int = 2) -> str:
+def roster_text(periods: int = 2) -> str:
     data = load_roster()
     if not data["taken"] or not data["mensen"]:
         return ("Er is nog geen huisrooster. Stel het in met:\n"
                 "rooster taken: keuken, badkamer, vuilnis\n"
                 "rooster mensen: Bas, Jan, Piet")
-    monday = week_start(datetime.now(TZ).date())
+    first = period_start(data, datetime.now(TZ).date())
+    length = data["weken"]
     lines = []
-    for w in range(weeks):
-        start = monday + timedelta(weeks=w)
-        key = start.isoformat()
-        label = "Deze week" if w == 0 else ("Volgende week" if w == 1 else f"Week van {start.day}-{start.month}")
-        lines.append(f"🧹 {label} ({start.day}-{start.month} t/m {(start + timedelta(days=6)).day}-{(start + timedelta(days=6)).month})")
+    for p in range(periods):
+        start = first + timedelta(weeks=p * length)
+        end = start + timedelta(days=7 * length - 1)
+        word = "week" if length == 1 else f"{length} weken"
+        label = f"Deze {word}" if p == 0 else ("Daarna" if p == 1 else f"Vanaf {start.day}-{start.month}")
+        if length == 1 and p == 1:
+            label = "Volgende week"
+        lines.append(f"🧹 {label} ({start.day}-{start.month} t/m {end.day}-{end.month})")
         for task, who in roster_week(data, start):
-            done = data["gedaan"].get(key, {}).get(task.lower())
+            done = data["gedaan"].get(start.isoformat(), {}).get(task.lower())
             mark = f" ✅ ({done['wie']})" if done else ""
             lines.append(f"• {task}: {who}{mark}")
         lines.append("")
@@ -3727,12 +3752,12 @@ def roster_done(task_text: str, who: str) -> str:
     if not want or not hits:
         return None   # geen taak uit het rooster: gewoon als vraag behandelen
     task = hits[0]
-    key = week_start(datetime.now(TZ).date()).isoformat()
+    key = period_start(data, datetime.now(TZ).date()).isoformat()
     data["gedaan"].setdefault(key, {})[task.lower()] = {"wie": who, "op": datetime.now(TZ).date().isoformat()}
     keep = sorted(data["gedaan"])[-8:]   # alleen de laatste weken bewaren
     data["gedaan"] = {k: data["gedaan"][k] for k in keep}
     save_roster(data)
-    return f"✅ {task} afgevinkt voor deze week (door {who})."
+    return f"✅ {task} afgevinkt (door {who})."
 
 
 def roster_command(text: str, who: str, owner: bool):
@@ -3755,6 +3780,23 @@ def roster_command(text: str, who: str, owner: bool):
             return f"Rooster bijgewerkt.\n\n{roster_text()}"
         if rest == "":
             return roster_text()
+        low_rest = rest.lower().rstrip(".!")
+        every = re.match(r"^(elke|om de)\s*(\d+)?\s*(week|weken)$", low_rest)
+        start_m = re.match(r"^start\s+(deze|volgende)\s+week$", low_rest)
+        if every or start_m or low_rest == "schuif":
+            if not owner:
+                return "Alleen de eigenaar van de bot kan het rooster aanpassen."
+            data = load_roster()
+            if every:
+                n = int(every.group(2) or (2 if every.group(1) == "om de" else 1))
+                data["weken"] = max(1, min(n, 8))
+            elif start_m:
+                monday = week_start(datetime.now(TZ).date())
+                data["start"] = (monday + timedelta(weeks=1 if start_m.group(1) == "volgende" else 0)).isoformat()
+            else:
+                data["schuif"] = data["schuif"] + 1
+            save_roster(data)
+            return f"Rooster bijgewerkt.\n\n{roster_text()}"
         return None   # bijvoorbeeld "rooster voor de komende weken?": gewone vraag
     if len(t) > 60:
         return None
@@ -3762,18 +3804,19 @@ def roster_command(text: str, who: str, owner: bool):
     return roster_done(task, who)
 
 
-def roster_context(weeks: int = 6) -> str:
+def roster_context(periods: int = 6) -> str:
     data = load_roster()
     if not data["taken"] or not data["mensen"]:
         return "Er is nog geen huisrooster ingesteld."
-    monday = week_start(datetime.now(TZ).date())
-    lines = []
-    for w in range(weeks):
-        start = monday + timedelta(weeks=w)
+    first = period_start(data, datetime.now(TZ).date())
+    lines = [f"Het rooster wisselt elke {data['weken']} week/weken."]
+    for p in range(periods):
+        start = first + timedelta(weeks=p * data["weken"])
+        end = start + timedelta(days=7 * data["weken"] - 1)
         done = data["gedaan"].get(start.isoformat(), {})
         parts = [f"{task}: {who}" + (" (al gedaan)" if task.lower() in done else "")
                  for task, who in roster_week(data, start)]
-        lines.append(f"Week van maandag {start.isoformat()}: " + "; ".join(parts))
+        lines.append(f"Van {start.isoformat()} t/m {end.isoformat()}: " + "; ".join(parts))
     return "\n".join(lines)
 
 
