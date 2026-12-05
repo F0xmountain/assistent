@@ -81,6 +81,14 @@ systemctl daemon-reload
 systemctl enable assistent-whatsapp
 systemctl restart assistent-whatsapp
 
+if ! grep -q '"me" *:' "$AUTH/creds.json" 2>/dev/null; then
+  echo
+  echo "Nog niet gekoppeld. De QR-code verschijnt zo hieronder (en in Telegram)."
+  echo "Scan hem met de prepaid-telefoon. Klaar? Druk Ctrl+C."
+  journalctl -u assistent-whatsapp -f -o cat -n 0 || true
+  exit 0
+fi
+
 echo
 echo "=============================================="
 echo " Klaar. Binnen een minuut krijg je in Telegram"

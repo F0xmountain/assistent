@@ -152,7 +152,9 @@ async function sendQr(qr) {
     return;
   }
   qrSent += 1;
-  say("Nieuwe QR-code naar Telegram gestuurd.");
+  // Ook in de terminal: journalctl -u assistent-whatsapp -f -o cat
+  console.log(`\nQR-code ${qrSent} van 6 (1 minuut geldig). Scan met WhatsApp > Gekoppelde apparaten:\n`
+    + (await QRCode.toString(qr, { type: "terminal", small: true })));
   if (!env.TELEGRAM_TOKEN || !env.ALLOWED_USER_ID) {
     say("Geen Telegram-gegevens; QR alleen hier:\n" + (await QRCode.toString(qr, { type: "terminal", small: true })));
     return;
