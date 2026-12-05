@@ -3,7 +3,8 @@
 // Draait als "gekoppeld apparaat" van het prepaid-nummer (zoals WhatsApp Web).
 // Een bericht van jouw eigen nummer (tekst, foto, spraak) gaat naar de bot (127.0.0.1/api/whatsapp),
 // het antwoord gaat terug naar WhatsApp. Berichten van anderen worden genegeerd.
-// In een groep reageert de bot alleen als jij hem met @ noemt of op hem reageert.
+// In een groep reageert de bot alleen als hij met @ genoemd wordt, en altijd in gastmodus:
+// je persoonlijke gegevens (agenda, notities, uitgaven, lijstjes) komen alleen in de privéchat.
 // Meldingen van de bot (briefje, herinneringen) komen binnen op 127.0.0.1:8766/send.
 //
 // Koppelen: de brug stuurt een QR-code naar je Telegram. Scan die met de
@@ -29,11 +30,80 @@ const TOKEN = env.WHATSAPP_BRIDGE_TOKEN || "";
 const PORT = Number(env.WEB_PORT || 8765);
 const PUSH_PORT = Number(env.WHATSAPP_PUSH_PORT || 8766);   // hier stuurt de bot meldingen heen
 const MAX_MEDIA = 7_000_000;
+const MAX_DOC = 10_000_000;   // PDF's voor de kluis
 const AUTH_DIR = env.WHATSAPP_AUTH_DIR || "/opt/assistent/data/whatsapp-auth";
 const log = pino({ level: env.WHATSAPP_LOG || "warn" });
 
 function digits(v) {
   return String(v || "").replace(/\D/g, "").replace(/^00/, "");
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------- Opwarmen en nachtrust (minder kans op een blokkade) ----------
+// Opwarmen: de eerste 14 dagen na het koppelen hooguit 20 berichten per uur naar anderen
+// (groepen en gasten). Gesprekken met jou tellen niet mee.
+// Nachtrust: tussen 23:00 en 7:00 stuurt de bot niets naar groepen; dat wacht tot de ochtend.
+const START_FILE = env.WHATSAPP_START_FILE || "/opt/assistent/data/whatsapp-start.json";
+const WARMUP_DAYS = Number(env.WHATSAPP_OPWARM_DAGEN || 14);
+const WARMUP_PER_HOUR = Number(env.WHATSAPP_OPWARM_PER_UUR || 20);
+const NIGHT_FROM = 23;
+const NIGHT_TO = 7;
+let warmupSent = [];
+
+function linkedSince() {
+  try {
+    return JSON.parse(fs.readFileSync(START_FILE, "utf8")).sinds || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function markLinked() {
+  if (linkedSince()) return;
+  try {
+    fs.writeFileSync(START_FILE, JSON.stringify({ sinds: Date.now() }));
+  } catch (e) {
+    say(`Koppeldatum opslaan mislukt: ${e.message}`);
+  }
+}
+
+function amsterdamHour(d = new Date()) {
+  return Number(new Intl.DateTimeFormat("nl-NL", { timeZone: "Europe/Amsterdam", hour: "numeric", hourCycle: "h23" }).format(d));
+}
+
+function isNight(d = new Date()) {
+  const h = amsterdamHour(d);
+  return h >= NIGHT_FROM || h < NIGHT_TO;
+}
+
+function msUntilMorning() {
+  let ms = 0;
+  while (isNight(new Date(Date.now() + ms)) && ms < 9 * 3600_000) ms += 60_000;
+  return ms;
+}
+
+async function throttle(jid) {
+  if (jid.endsWith("@g.us") && isNight()) {
+    await sleep(msUntilMorning() + Math.random() * 20 * 60_000);   // ergens tussen 7:00 en 7:20
+  }
+  if (ALLOWED.length && jid === `${ALLOWED[0]}@s.whatsapp.net`) return;   // jij: geen limiet
+  const since = linkedSince();
+  if (!since || Date.now() - since > WARMUP_DAYS * 86400_000) return;
+  for (;;) {
+    const now = Date.now();
+    warmupSent = warmupSent.filter((t) => now - t < 3600_000);
+    if (warmupSent.length < WARMUP_PER_HOUR) {
+      warmupSent.push(now);
+      return;
+    }
+    await sleep(3600_000 - (now - warmupSent[0]) + 1000);
+  }
+}
+
+function humanDelay(text) {
+  const typing = Math.min(String(text).length * 25, 3000) * (0.5 + Math.random() * 0.5);
+  return Math.round(1500 + Math.random() * 1500 + typing);
 }
 
 function say(text) {
@@ -73,6 +143,8 @@ function messageText(m) {
     c.extendedTextMessage?.text ||
     c.imageMessage?.caption ||
     c.videoMessage?.caption ||
+    c.documentMessage?.caption ||
+    c.documentWithCaptionMessage?.message?.documentMessage?.caption ||
     ""
   ).trim();
 }
@@ -95,7 +167,7 @@ async function askBot(body) {
   });
   if (!res.ok) throw new Error(`bot gaf ${res.status}`);
   const data = await res.json();
-  return { texts: data.antwoorden || [], voices: data.spraak || [] };
+  return { texts: data.antwoorden || [], voices: data.spraak || [], docs: data.documenten || [] };
 }
 
 async function sendVoice(jid, b64, quoted) {
@@ -123,7 +195,15 @@ function startPushServer() {
     }
     try {
       const body = JSON.parse(raw || "{}");
-      const jid = `${ALLOWED[0]}@s.whatsapp.net`;
+      // Standaard naar jou; de bot mag ook naar een groep sturen (groepsherinneringen).
+      const jid = typeof body.naar === "string" && body.naar.endsWith("@g.us") ? body.naar : `${ALLOWED[0]}@s.whatsapp.net`;
+      if (jid.endsWith("@g.us")) {
+        // Naar een groep: meteen "ok" zeggen en op de achtergrond sturen (nachtrust kan wachten).
+        done(200, "ingepland");
+        current.sendMessage(jid, { text: toWhatsApp(body.tekst || "") })
+          .catch((e) => say(`Groepsbericht mislukt: ${e.message}`));
+        return;
+      }
       if (body.spraak) {
         await sendVoice(jid, body.spraak);
       } else if (body.tekst) {
@@ -197,7 +277,6 @@ async function sendPairingCode(sock) {
   }
 }
 
-const warned = new Set();
 let pairingAsked = false;
 let pairingTries = 0;
 let failures = 0;
@@ -219,6 +298,17 @@ async function start() {
     syncFullHistory: false,
   });
 
+  // Elk bericht eerst even "typen": willekeurig 1,5 tot ~6 seconden, langer bij lange tekst.
+  // Zo lijkt de bot minder op een robot (kleinere kans op een blokkade).
+  const rawSend = sock.sendMessage.bind(sock);
+  sock.sendMessage = async (jid, content, options) => {
+    await throttle(jid);
+    if (content?.text || content?.audio) {
+      await sock.sendPresenceUpdate(content.audio ? "recording" : "composing", jid).catch(() => {});
+      await sleep(humanDelay(content.text || ""));
+    }
+    return rawSend(jid, content, options);
+  };
   current = sock;
   connected = false;
   sock.ev.on("creds.update", saveCreds);
@@ -231,6 +321,7 @@ async function start() {
     if (u.connection === "open") {
       connected = true;
       failures = 0;
+      markLinked();
       say("Verbonden met WhatsApp.");
       if (pairingAsked || qrSent) await telegram("✅ WhatsApp is gekoppeld. Stuur de assistent maar een appje.");
       pairingAsked = false;
@@ -336,34 +427,428 @@ async function setHouseGroup(jid, on) {
   }
 }
 
-// Mag deze gast nu iets vragen? Geeft "ok", "stil" (niets zeggen) of een tekst om één keer te sturen.
-function guestAllowed(id) {
+// ---------- Toegang (rangen) ----------
+// Regelen vanuit je eigen WhatsApp-chat met de bot:
+//   "toegang"                      -> lijst
+//   "toegang 0612345678 B"         -> rang geven (A, B, C of zwart)
+//   "toegang 0612345678 B 7 dagen" -> tijdelijk
+//   "toegang 0612345678 weg"       -> rang weghalen
+//   Een contact delen met de bot   -> bot vraagt welke rang
+//   Onbekende stuurt een appje     -> krijgt geen antwoord; staat in je volgende ochtendbriefje
+// Gasten (A/B/C) kunnen het rooster en algemene vragen stellen, nooit jouw eigen gegevens.
+
+const ACCESS_FILE = env.WHATSAPP_ACCESS_FILE || "/opt/assistent/data/whatsapp-toegang.json";
+const RANKS = {
+  A: { max: Infinity, uitleg: "onbeperkt chatten" },
+  B: { max: Number(env.WHATSAPP_RANG_B || 5), uitleg: "" },
+  C: { max: Number(env.WHATSAPP_RANG_C || 2), uitleg: "" },
+  ZWART: { max: 0, uitleg: "genegeerd" },
+};
+RANKS.B.uitleg = `max ${RANKS.B.max} per dag`;
+RANKS.C.uitleg = `max ${RANKS.C.max} per dag`;
+let access = loadAccess();
+let pendingRank = null;   // {id, naam, tot}: wacht op jouw antwoord A/B/C/zwart (30 minuten)
+
+function loadAccess() {
+  try {
+    return JSON.parse(fs.readFileSync(ACCESS_FILE, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+function saveAccess() {
+  try {
+    fs.writeFileSync(ACCESS_FILE, JSON.stringify(access, null, 1));
+  } catch (e) {
+    say(`Toegang opslaan mislukt: ${e.message}`);
+  }
+}
+
+// 06-12345678, +31 6 1234 5678 en 0031612345678 worden allemaal 31612345678.
+function normalizeNumber(v) {
+  let n = digits(v);
+  if (/^0[1-9]/.test(String(v).replace(/\D/g, ""))) n = "31" + n.slice(1);
+  return n;
+}
+
+function rankOf(ids) {
   const now = Date.now();
-  if (!id || BLOCKED.has(id)) return "stil";
+  for (const id of ids) {
+    const a = access[id];
+    if (!a) continue;
+    if (a.tot && a.tot < now) {
+      delete access[id];
+      saveAccess();
+      continue;
+    }
+    return a.rang;
+  }
+  return null;
+}
+
+function setRank(id, rang, naam, days) {
+  writeUnknown(readUnknown().filter((x) => x.id !== id));   // is afgehandeld
+  if (rang === "WEG") {
+    delete access[id];
+  } else {
+    access[id] = { rang, naam: naam || access[id]?.naam || "", sinds: new Date().toISOString().slice(0, 10),
+      ...(days ? { tot: Date.now() + days * 86400_000 } : {}) };
+  }
+  saveAccess();
+}
+
+function accessList() {
+  const rows = Object.entries(access).map(([id, a]) => {
+    const tot = a.tot ? ` (tot ${new Date(a.tot).toISOString().slice(0, 10)})` : "";
+    return `• ${a.naam ? a.naam + " " : ""}+${id}: ${a.rang === "ZWART" ? "zwart" : a.rang}${tot}`;
+  });
+  const waiting = readUnknown().map((x) => `• ${x.naam ? x.naam + " " : ""}+${x.id}: "${x.tekst}"`);
+  return "🔐 Toegang\n" + (rows.length ? rows.join("\n") : "Nog niemand.") + "\n\n" +
+    (waiting.length ? "Nieuwe afzenders (nog geen rang):\n" + waiting.join("\n") + "\n\n" : "") +
+    `A = ${RANKS.A.uitleg}, B = ${RANKS.B.uitleg}, C = ${RANKS.C.uitleg}, zwart = ${RANKS.ZWART.uitleg}.\n` +
+    "Toevoegen: toegang 0612345678 B (of deel een contact met mij).";
+}
+
+// Onbekenden bewaren voor het ochtendbriefje (de bot leest en leegt dit bestand).
+const UNKNOWN_FILE = env.WHATSAPP_UNKNOWN_FILE || "/opt/assistent/data/whatsapp-onbekend.json";
+
+function readUnknown() {
+  try {
+    return JSON.parse(fs.readFileSync(UNKNOWN_FILE, "utf8"));
+  } catch {
+    return [];
+  }
+}
+
+function writeUnknown(list) {
+  try {
+    fs.writeFileSync(UNKNOWN_FILE, JSON.stringify(list.slice(-20)));
+  } catch (e) {
+    say(`Onbekenden opslaan mislukt: ${e.message}`);
+  }
+}
+
+const unknownSeen = new Map();   // id -> laatste keer opgeslagen (spam van onbekenden kost zo niets)
+
+function rememberUnknown(id, naam, tekst) {
+  const now = Date.now();
+  if (now - (unknownSeen.get(id + naam) || 0) < 600_000) return;
+  unknownSeen.set(id + naam, now);
+  const list = readUnknown().filter((x) => x.id !== id);
+  list.push({ id, naam, tekst, op: new Date().toISOString() });
+  writeUnknown(list);
+}
+
+function parseRank(word) {
+  const w = String(word || "").toUpperCase();
+  if (["A", "B", "C"].includes(w)) return w;
+  if (["ZWART", "BLOKKEER", "BLACK"].includes(w)) return "ZWART";
+  if (["WEG", "NEE", "VERWIJDER"].includes(w)) return "WEG";
+  return null;
+}
+
+// Beheerberichten van de eigenaar. Geeft een antwoord, of null als het geen beheerbericht is.
+function ownerAccessCommand(m) {
+  const c = m.message || {};
+  const card = c.contactMessage || c.contactsArrayMessage?.contacts?.[0];
+  if (card?.vcard) {
+    const num = (card.vcard.match(/waid=(\d+)/) || card.vcard.match(/TEL[^:]*:([+\d\s-]+)/) || [])[1];
+    if (!num) return "Ik zie geen telefoonnummer in dat contact.";
+    pendingRank = { id: normalizeNumber(num), naam: card.displayName || "", tot: Date.now() + 1800_000 };
+    return `Welke rang krijgt ${pendingRank.naam || "+" + pendingRank.id}? Antwoord met A, B, C, zwart of nee.\n` +
+      `A = ${RANKS.A.uitleg}, B = ${RANKS.B.uitleg}, C = ${RANKS.C.uitleg}.`;
+  }
+  const text = messageText(m);
+  if (pendingRank && pendingRank.tot < Date.now()) pendingRank = null;
+  if (pendingRank) {
+    const r = text.match(/^\s*([a-z]+)(?:\s+(\d+)\s*dag(?:en)?)?\s*[.!]?\s*$/i);
+    const rang = r && parseRank(r[1]);
+    if (rang) {
+      const p = pendingRank;
+      pendingRank = null;
+      if (rang === "WEG") return `Oké, ${p.naam || "+" + p.id} krijgt geen toegang.`;
+      setRank(p.id, rang, p.naam, r[2] ? Number(r[2]) : 0);
+      return `✅ ${p.naam || "+" + p.id} heeft nu rang ${rang === "ZWART" ? "zwart" : rang}` +
+        (r[2] ? ` voor ${r[2]} dagen.` : ".");
+    }
+  }
+  const t = text.match(/^\s*toegang\b\s*(.*)$/i);
+  if (!t) return null;
+  const rest = t[1].trim();
+  if (!rest) return accessList();
+  const a = rest.match(/^([+\d][\d\s-]{6,})\s+([a-z]+)(?:\s+(\d+)\s*dag(?:en)?)?\s*$/i);
+  const rang = a && parseRank(a[2]);
+  if (!rang) return "Gebruik: toegang 0612345678 B (A, B, C, zwart of weg). Of alleen: toegang";
+  const id = normalizeNumber(a[1]);
+  setRank(id, rang, "", a[3] ? Number(a[3]) : 0);
+  return rang === "WEG" ? `+${id} heeft geen rang meer.` :
+    `✅ +${id} heeft nu rang ${rang === "ZWART" ? "zwart" : rang}${a[3] ? ` voor ${a[3]} dagen` : ""}.`;
+}
+
+// ---------- Vanuit je privéchat iets in een groep zetten ----------
+//   "stuur naar Lange Leidse: wie heeft mijn fiets geleend?"
+//   "stuur rooster naar Lange Leidse"   -> zet het huisrooster in die groep
+//   "herinner Lange Leidse: elke dinsdag om 20:00 papier aan de straat" -> groepsherinnering
+//   "rooster in Lange Leidse aan" (of "... aan om 18:00", "... uit") -> rooster vanzelf bij elke nieuwe periode
+// De groepsnaam mag een deel van de naam zijn (hoofdletters maken niet uit).
+
+async function findGroup(sock, name) {
+  const groups = Object.values(await sock.groupFetchAllParticipating());
+  const want = name.trim().toLowerCase();
+  const exact = groups.filter((g) => (g.subject || "").toLowerCase() === want);
+  const partial = groups.filter((g) => (g.subject || "").toLowerCase().includes(want));
+  return exact.length ? exact : partial;
+}
+
+async function ownerGroupCommand(sock, m) {
+  const text = messageText(m);
+  const auto = text.match(/^\s*rooster\s+in\s+(?:de\s+groep\s+)?(.+?)\s+(aan|uit)(?:\s+om\s+(\d{1,2})(?:[:.]\d{2})?)?\s*[.!]?\s*$/i);
+  const remind = text.match(/^\s*herinner\s+(?:de\s+groep\s+)?([^:]+?)\s*:\s*([\s\S]+)$/i);
+  const roster = text.match(/^\s*stuur\s+(?:het\s+)?rooster\s+naar\s+(?:de\s+groep\s+)?(.+?)\s*[.!]?\s*$/i);
+  const free = text.match(/^\s*(?:stuur|zeg|zet)\s+(?:naar|in)\s+(?:de\s+groep\s+)?([^:]+?)\s*:\s*([\s\S]+)$/i);
+  const pollIn = text.match(/^\s*(?:poll|peiling)\s+(?:in|naar)\s+(?:de\s+groep\s+)?([^:]+?)\s*:\s*([\s\S]+)$/i);
+  if (!roster && !free && !remind && !auto && !pollIn) return null;
+  const name = (pollIn || auto || remind || roster || free)[1];
+  let found;
+  try {
+    found = await findGroup(sock, name);
+  } catch (e) {
+    return `Kon de groepen niet ophalen (${e.message}).`;
+  }
+  // Geen groep met die naam? Dan was het een gewoon bericht ("herinner me morgen: ...",
+  // "zet in mijn agenda: ...") en gaat het naar de bot.
+  if (!found.length) return null;
+  if (found.length > 1) return `Meerdere groepen passen: ${found.map((g) => g.subject).join(", ")}. Wees iets preciezer.`;
+  const group = found[0];
+  if (pollIn) {
+    const poll = parsePoll(`poll: ${pollIn[2]}`);
+    if (!poll) return "Gebruik: poll in Lange Leidse: wie eet er vanavond mee?";
+    await sock.sendMessage(group.id, { poll });
+    return `📊 Peiling gestuurd naar ${group.subject}.`;
+  }
+  if (auto) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${PORT}/api/roostergroep`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "X-Assistent-Bridge": TOKEN },
+        body: JSON.stringify({ jid: group.id, naam: group.subject, aan: auto[2].toLowerCase() === "aan",
+          uur: auto[3] ? Number(auto[3]) : null }),
+        signal: AbortSignal.timeout(30_000),
+      });
+      return ((await res.json()).antwoorden || [])[0] || "Geen antwoord van de bot.";
+    } catch (e) {
+      return `Kon het niet instellen (${e.message}).`;
+    }
+  }
+  if (remind) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${PORT}/api/groepherinnering`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "X-Assistent-Bridge": TOKEN },
+        body: JSON.stringify({ jid: group.id, naam: group.subject, tekst: remind[2].trim() }),
+        signal: AbortSignal.timeout(120_000),
+      });
+      return ((await res.json()).antwoorden || [])[0] || "Geen antwoord van de bot.";
+    } catch (e) {
+      return `Kon de herinnering niet zetten (${e.message}).`;
+    }
+  }
+  let body = free ? free[2].trim() : "";
+  if (roster) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${PORT}/api/gast`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "X-Assistent-Bridge": TOKEN },
+        body: JSON.stringify({ tekst: "rooster", naam: "", eigenaar: true }),
+        signal: AbortSignal.timeout(60_000),
+      });
+      body = ((await res.json()).antwoorden || [])[0] || "";
+    } catch (e) {
+      return `Kon het rooster niet ophalen (${e.message}).`;
+    }
+  }
+  if (!body) return "Er staat niets om te sturen.";
+  await sock.sendMessage(group.id, { text: toWhatsApp(body) });
+  return `✅ Gestuurd naar ${group.subject}.`;
+}
+
+// ---------- Herinneringen door groepsbeheerders ----------
+// In elke groep waar de bot in zit kunnen beheerders van die groep (en jij):
+//   "@bot herinner elke dinsdag om 20:00 papier aan de straat"
+//   "@bot herinneringen"              -> lijst voor deze groep
+//   "@bot verwijder herinnering 2"
+// Max 10 per groep, en alleen dagelijks, wekelijks, maandelijks of eenmalig.
+
+async function isGroupAdmin(sock, jid, numbers) {
+  try {
+    const meta = await sock.groupMetadata(jid);
+    return meta.participants.some((p) => p.admin &&
+      [p.id, p.lid, p.phoneNumber].filter(Boolean).some((x) => numbers.includes(digits(jidId(x)))));
+  } catch (e) {
+    say(`Groepsinfo ophalen mislukt: ${e.message}`);
+    return false;
+  }
+}
+
+async function callBot(path, body) {
+  const res = await fetch(`http://127.0.0.1:${PORT}${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "X-Assistent-Bridge": TOKEN },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(120_000),
+  });
+  return ((await res.json()).antwoorden || [])[0] || "Geen antwoord van de bot.";
+}
+
+// ---------- Peilingen ----------
+// "@bot poll: wie eet er vanavond mee?"            -> Ja / Nee
+// "@bot poll: pizza of pasta? pizza, pasta, wok"   -> eigen opties (max 12)
+// Privé aan de bot: "poll in Lange Leidse: wie eet er mee?"
+// WhatsApp telt de stemmen zelf; iedereen ziet de uitslag in de peiling.
+
+function parsePoll(text) {
+  const m = String(text).match(/^\s*(?:poll|peiling|stemming)\s*:?\s+([\s\S]+)$/i);
+  if (!m) return null;
+  const rest = m[1].trim();
+  let name = rest, opts = "";
+  const q = rest.indexOf("?");
+  const colon = rest.indexOf(":");
+  if (q >= 0) { name = rest.slice(0, q + 1); opts = rest.slice(q + 1); }
+  else if (colon >= 0) { name = rest.slice(0, colon); opts = rest.slice(colon + 1); }
+  name = name.trim();
+  let values = opts.split(/\s*(?:,|;|\/|\n|\s+of\s+)\s*/i)
+    .map((v) => v.trim().replace(/[.!]+$/, "").slice(0, 100)).filter(Boolean);
+  values = [...new Set(values)].slice(0, 12);
+  if (values.length < 2) values = ["Ja", "Nee"];
+  if (!name) return null;
+  return { name: name.slice(0, 250), values, selectableCount: 1 };
+}
+
+async function groupPollCommand(sock, m, jid, numbers, owner) {
+  const poll = parsePoll(stripMentions(messageText(m)));
+  if (!poll) return false;
+  if (!owner) {
+    const rang = rankOf(numbers);
+    if (rang === "ZWART" || !(rang || houseGroups.has(jid))) return true;
+    const check = guestAllowed(numbers[0] || jidId(m.key.participant), rang ? RANKS[rang].max : GUEST_MAX, messageText(m));
+    if (check !== "ok") {
+      if (check !== "stil") await sock.sendMessage(jid, { text: check }, { quoted: m });
+      return true;
+    }
+  }
+  await sock.sendMessage(jid, { poll });
+  return true;
+}
+
+async function groupReminderCommand(sock, m, jid, numbers, owner) {
+  const text = stripMentions(messageText(m));
+  const set = text.match(/^herinner(?:ing)?\s*:?\s+([\s\S]+)$/i);
+  const list = /^herinneringen\s*\??$/i.test(text);
+  const del = text.match(/^(?:verwijder|wis)\s+herinnering\s+(\d+)\s*$/i);
+  if (!set && !list && !del) return false;
+  const reply = (t) => sock.sendMessage(jid, { text: t }, { quoted: m });
+  if (!owner) {
+    if (rankOf(numbers) === "ZWART") return true;
+    if (!(await isGroupAdmin(sock, jid, numbers))) {
+      await reply("Alleen beheerders van deze groep kunnen herinneringen regelen.");
+      return true;
+    }
+    const check = guestAllowed(numbers[0], 10, text);   // ook beheerders mogen niet spammen
+    if (check !== "ok") {
+      if (check !== "stil") await reply(check);
+      return true;
+    }
+  }
+  let meta = { subject: "groep" };
+  try { meta = await sock.groupMetadata(jid); } catch {}
+  try {
+    if (set) {
+      await reply(await callBot("/api/groepherinnering", { jid, naam: meta.subject, tekst: set[1].trim(),
+        door: owner ? "" : (m.pushName || numbers[0] || "beheerder") }));
+    } else {
+      await reply(await callBot("/api/groepherinneringen", { jid, actie: del ? "weg" : "lijst",
+        nummer: del ? Number(del[1]) : null }));
+    }
+  } catch (e) {
+    await reply(`Dat lukte niet (${e.message}).`);
+  }
+  return true;
+}
+
+// Mag deze gast nu iets vragen? Geeft "ok", "stil" (niets zeggen) of een tekst om één keer te sturen.
+// Spamfilter voor gasten (jij hebt er nooit last van):
+// - meer dan 5 berichten per minuut, of 3x dezelfde tekst binnen 10 minuten -> 24 uur genegeerd
+// - 3 keer zo'n blokkade -> automatisch rang zwart (voorgoed, terugdraaien met "toegang nummer weg")
+// - samen meer dan 20 gastberichten per minuut (massa-aanval) -> alle gasten 15 minuten stil
+// Blokkades zie je in je volgende ochtendbriefje en bij "toegang".
+const guestTexts = new Map();   // id -> [{t, tekst}]
+const guestStrikes = new Map();
+let allGuests = [];
+let guestsPausedUntil = 0;
+
+function blockGuest(id, reason) {
+  const now = Date.now();
+  guestBlockedUntil.set(id, now + 24 * 3600_000);
+  const strikes = (guestStrikes.get(id) || 0) + 1;
+  guestStrikes.set(id, strikes);
+  if (strikes >= 3) {
+    setRank(id, "ZWART", access[id]?.naam || "auto-blokkade");
+    rememberUnknown(id, "🚫 Voorgoed geblokkeerd", `${reason} (3e keer)`);
+  } else {
+    rememberUnknown(id, "🚫 24 uur geblokkeerd", reason);
+  }
+  say(`Gast ${id} geblokkeerd: ${reason}.`);
+}
+
+function guestAllowed(id, max = GUEST_MAX, text = "") {
+  const now = Date.now();
+  if (!id || BLOCKED.has(id) || max <= 0) return "stil";
+  if (guestsPausedUntil > now) return "stil";
   if ((guestBlockedUntil.get(id) || 0) > now) return "stil";
+
+  allGuests = allGuests.filter((t) => now - t < 60_000);
+  allGuests.push(now);
+  if (allGuests.length > 20) {
+    guestsPausedUntil = now + 15 * 60_000;
+    rememberUnknown("alle gasten", "⚠️ Spamgolf", "meer dan 20 gastberichten per minuut, gasten 15 min stil");
+    say("Spamgolf: alle gasten 15 minuten stil.");
+    return "stil";
+  }
+
   const recent = (guestRecent.get(id) || []).filter((t) => now - t < 60_000);
   recent.push(now);
   guestRecent.set(id, recent);
-  if (recent.length > 5) {
-    guestBlockedUntil.set(id, now + 24 * 3600_000);
-    say(`Gast ${id} 24 uur geblokkeerd (spam).`);
-    telegram(`🚫 Huisgenoot ${id} stuurde te veel berichten en wordt 24 uur genegeerd.`);
-    return "Even pauze: te veel berichten achter elkaar. Ik reageer morgen weer.";
+  const norm = String(text).trim().toLowerCase();
+  const texts = (guestTexts.get(id) || []).filter((x) => now - x.t < 600_000);
+  texts.push({ t: now, tekst: norm });
+  guestTexts.set(id, texts);
+  const same = norm ? texts.filter((x) => x.tekst === norm).length : 0;
+  if (recent.length > 5 || same >= 3) {
+    blockGuest(id, recent.length > 5 ? "te veel berichten per minuut" : "steeds hetzelfde bericht");
+    return "Even pauze: te veel berichten. Ik reageer morgen weer.";
   }
+
   const day = new Date().toISOString().slice(0, 10);
   const d = guestDay.get(id)?.day === day ? guestDay.get(id) : { day, count: 0, warned: false };
   guestDay.set(id, d);
-  if (d.count >= GUEST_MAX) {
+  if (d.count >= max) {
     if (d.warned) return "stil";
     d.warned = true;
-    return `Je hebt vandaag al ${GUEST_MAX} vragen gesteld. Morgen weer!`;
+    return `Je hebt vandaag al ${max} vragen gesteld. Morgen weer!`;
   }
   d.count += 1;
   return "ok";
 }
 
-async function handleGuest(sock, m, jid, id) {
-  const check = guestAllowed(id);
+// Groepsnaam, alleen opgehaald als het nodig is (verjaardagen).
+async function groupName(sock, jid, text) {
+  if (!jid.endsWith("@g.us") || !/verjaardag|jarig/i.test(text)) return "";
+  try { return (await sock.groupMetadata(jid)).subject || ""; } catch { return ""; }
+}
+
+async function handleGuest(sock, m, jid, id, max, owner = false) {
+  const check = owner ? "ok" : guestAllowed(id, max, messageText(m));
   if (check === "stil") return;
   if (check !== "ok") {
     await sock.sendMessage(jid, { text: check }, { quoted: m });
@@ -380,7 +865,8 @@ async function handleGuest(sock, m, jid, id) {
     const res = await fetch(`http://127.0.0.1:${PORT}/api/gast`, {
       method: "POST",
       headers: { "content-type": "application/json", "X-Assistent-Bridge": TOKEN },
-      body: JSON.stringify({ tekst: text, naam: m.pushName || "huisgenoot" }),
+      body: JSON.stringify({ tekst: text, naam: m.pushName || "huisgenoot", eigenaar: owner,
+        groep: jid.endsWith("@g.us") ? jid : "", groepnaam: await groupName(sock, jid, text) }),
       signal: AbortSignal.timeout(180_000),
     });
     if (!res.ok) throw new Error(`bot gaf ${res.status}`);
@@ -406,6 +892,8 @@ async function handle(sock, m) {
   if (isGroup) {
     // In groepen reageert de bot alleen als hij aangesproken wordt (@ of reactie op hem).
     if (!addressesBot(sock, m)) return;
+    if (await groupPollCommand(sock, m, jid, numbers, allowed)) return;
+    if (await groupReminderCommand(sock, m, jid, numbers, allowed)) return;
     if (allowed) {
       const cmd = stripMentions(messageText(m)).toLowerCase().match(/^huisgroep\s+(aan|uit)[.!]?$/);
       if (cmd) {
@@ -417,35 +905,55 @@ async function handle(sock, m) {
         }, { quoted: m });
         return;
       }
+      // Ook voor jou is een groep "openbaar": je agenda, notities en uitgaven komen hier
+      // nooit langs. Daarvoor app je de bot privé. Je mag hier wel het rooster aanpassen.
+      await handleGuest(sock, m, jid, numbers[0], Infinity, true);
+      return;
     } else {
-      if (houseGroups.has(jid)) await handleGuest(sock, m, jid, numbers[0] || jidId(m.key.participant));
+      const rang = rankOf(numbers);
+      if (rang === "ZWART") return;
+      // In een huisgroep mag iedereen (standaard 20 per dag); met een rang geldt die rang.
+      if (rang || houseGroups.has(jid)) {
+        await handleGuest(sock, m, jid, numbers[0] || jidId(m.key.participant), rang ? RANKS[rang].max : GUEST_MAX);
+      }
       return;
     }
   } else if (!allowed) {
-    const who = numbers[0] || jid;
-    say(`Bericht van onbekende afzender genegeerd: ${who}`);
-    if (!warned.has(who)) {
-      warned.add(who);
-      await telegram(
-        `ℹ️ WhatsApp-bericht van ${who} genegeerd. ` +
-        (ALLOWED.length ? "Dat nummer staat niet bij WHATSAPP_ALLOWED." :
-          "Zet je eigen nummer bij WHATSAPP_ALLOWED in het instellingenbestand.")
-      );
+    const rang = rankOf(numbers);
+    if (rang === "ZWART") return;
+    if (rang) {
+      await handleGuest(sock, m, jid, numbers[0], RANKS[rang].max);
+      return;
     }
+    const who = numbers[0] || jidId(jid);
+    say(`Bericht van onbekende afzender genegeerd: ${who}`);
+    // Niet meteen storen en niet antwoorden: de bot noemt nieuwe afzenders in het volgende ochtendbriefje.
+    rememberUnknown(who, m.pushName || "", messageText(m).slice(0, 100));
     return;
+  }
+
+  // Jouw eigen beheerberichten (toegang, contact delen, naar groep sturen) handelt de brug zelf af.
+  if (!isGroup) {
+    const reply = (await ownerGroupCommand(sock, m)) || ownerAccessCommand(m);
+    if (reply) {
+      await sock.sendMessage(jid, { text: reply });
+      return;
+    }
   }
 
   const c = m.message;
   const text = isGroup ? stripMentions(messageText(m)) : messageText(m);
-  const image = c.imageMessage || (c.documentMessage?.mimetype?.startsWith("image/") ? c.documentMessage : null);
+  const docMsg = c.documentMessage || c.documentWithCaptionMessage?.message?.documentMessage;
+  const image = c.imageMessage || (docMsg?.mimetype?.startsWith("image/") ? docMsg : null);
+  const pdf = !isGroup && docMsg?.mimetype === "application/pdf" ? docMsg : null;
   const audio = c.audioMessage;
   await sock.readMessages([m.key]);
 
   let body;
-  if (image || audio) {
-    const media = image || audio;
-    if (Number(media.fileLength || 0) > MAX_MEDIA) {
-      await sock.sendMessage(jid, { text: "Dat bestand is te groot (max 7 MB)." }, { quoted: m });
+  if (image || audio || pdf) {
+    const media = image || audio || pdf;
+    if (Number(media.fileLength || 0) > (pdf ? MAX_DOC : MAX_MEDIA)) {
+      await sock.sendMessage(jid, { text: `Dat bestand is te groot (max ${pdf ? 10 : 7} MB).` }, { quoted: m });
       return;
     }
     let data;
@@ -455,14 +963,16 @@ async function handle(sock, m) {
       await sock.sendMessage(jid, { text: `Kon het bestand niet ophalen (${e.message}).` }, { quoted: m });
       return;
     }
-    body = image
+    body = pdf
+      ? { soort: "document", tekst: text, mime: "application/pdf", data: data.toString("base64") }
+      : image
       ? { soort: "foto", tekst: text, mime: image.mimetype || "image/jpeg", data: data.toString("base64") }
       : { soort: "spraak", mime: (audio.mimetype || "audio/ogg").split(";")[0], seconden: audio.seconds || 0,
           data: data.toString("base64") };
   } else if (text) {
     body = { soort: "tekst", tekst: text };
   } else {
-    await sock.sendMessage(jid, { text: "Ik kan tekst, foto's en spraakberichten verwerken." }, { quoted: m });
+    await sock.sendMessage(jid, { text: "Ik kan tekst, foto's, PDF's en spraakberichten verwerken." }, { quoted: m });
     return;
   }
 
@@ -471,16 +981,25 @@ async function handle(sock, m) {
   try {
     out = await askBot(body);
   } catch (e) {
-    out = { texts: [`Er ging iets mis met de assistent (${e.message}). Telegram werkt mogelijk wel.`], voices: [] };
+    out = { texts: [`Er ging iets mis met de assistent (${e.message}). Telegram werkt mogelijk wel.`], voices: [], docs: [] };
   }
   await sock.sendPresenceUpdate("paused", jid);
-  const texts = out.texts.length || out.voices.length ? out.texts : ["(geen antwoord)"];
+  const texts = out.texts.length || out.voices.length || out.docs.length ? out.texts : ["(geen antwoord)"];
   for (const [i, r] of texts.entries()) {
     // In een groep het eerste antwoord als reactie op jouw bericht, zodat duidelijk is waar het bij hoort.
     await sock.sendMessage(jid, { text: toWhatsApp(r) }, isGroup && i === 0 ? { quoted: m } : undefined);
   }
   for (const v of out.voices) await sendVoice(jid, v);
+  for (const d of out.docs) {
+    // Bestand uit de kluis terug (alleen in jouw privéchat).
+    await sock.sendMessage(jid, { document: Buffer.from(d.data, "base64"), fileName: d.naam,
+      mimetype: DOC_MIME[(d.naam.match(/\.\w+$/) || [".pdf"])[0].toLowerCase()] || "application/octet-stream",
+      caption: d.tekst || undefined });
+  }
 }
+
+const DOC_MIME = { ".pdf": "application/pdf", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+  ".webp": "image/webp", ".heic": "image/heic" };
 
 function fatal(e) {
   say(`Fout: ${e.stack || e}`);
