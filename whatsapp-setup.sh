@@ -51,6 +51,10 @@ else
   zet WHATSAPP_NUMBER "${BOTNR//[^0-9]/}"
   zet WHATSAPP_ALLOWED "${MIJNNR//[^0-9]/}"
 fi
+if ! grep -q '^NAAM=.' "$ENV"; then
+  read -rp "Jouw voornaam (voor het huisrooster): " NAAM
+  zet NAAM "${NAAM//[^[:alnum:] -]/}"
+fi
 if ! grep -q '^WHATSAPP_BRIDGE_TOKEN=.' "$ENV"; then
   zet WHATSAPP_BRIDGE_TOKEN "$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 fi
@@ -67,7 +71,8 @@ sleep 10
 stap "5/5 WhatsApp-brug starten"
 # Een half afgemaakte koppeling weggooien, zodat je een verse QR-code krijgt.
 AUTH=/opt/assistent/data/whatsapp-auth
-if [[ -d "$AUTH" ]] && ! grep -q '"registered": *true' "$AUTH/creds.json" 2>/dev/null; then
+# (Een gekoppelde sessie heeft "me" in creds.json; "registered" staat na QR-koppelen op false.)
+if [[ -d "$AUTH" ]] && ! grep -q '"me" *:' "$AUTH/creds.json" 2>/dev/null; then
   systemctl stop assistent-whatsapp 2>/dev/null || true
   rm -rf "$AUTH"
 fi
