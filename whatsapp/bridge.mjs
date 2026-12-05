@@ -30,6 +30,7 @@ const TOKEN = env.WHATSAPP_BRIDGE_TOKEN || "";
 const PORT = Number(env.WEB_PORT || 8765);
 const PUSH_PORT = Number(env.WHATSAPP_PUSH_PORT || 8766);   // hier stuurt de bot meldingen heen
 const MAX_MEDIA = 7_000_000;
+const MAX_DOC = 10_000_000;   // PDF's voor de kluis
 const AUTH_DIR = env.WHATSAPP_AUTH_DIR || "/opt/assistent/data/whatsapp-auth";
 const log = pino({ level: env.WHATSAPP_LOG || "warn" });
 
@@ -142,6 +143,8 @@ function messageText(m) {
     c.extendedTextMessage?.text ||
     c.imageMessage?.caption ||
     c.videoMessage?.caption ||
+    c.documentMessage?.caption ||
+    c.documentWithCaptionMessage?.message?.documentMessage?.caption ||
     ""
   ).trim();
 }
@@ -164,7 +167,7 @@ async function askBot(body) {
   });
   if (!res.ok) throw new Error(`bot gaf ${res.status}`);
   const data = await res.json();
-  return { texts: data.antwoorden || [], voices: data.spraak || [] };
+  return { texts: data.antwoorden || [], voices: data.spraak || [], docs: data.documenten || [] };
 }
 
 async function sendVoice(jid, b64, quoted) {
@@ -604,8 +607,9 @@ async function ownerGroupCommand(sock, m) {
   const remind = text.match(/^\s*herinner\s+(?:de\s+groep\s+)?([^:]+?)\s*:\s*([\s\S]+)$/i);
   const roster = text.match(/^\s*stuur\s+(?:het\s+)?rooster\s+naar\s+(?:de\s+groep\s+)?(.+?)\s*[.!]?\s*$/i);
   const free = text.match(/^\s*(?:stuur|zeg|zet)\s+(?:naar|in)\s+(?:de\s+groep\s+)?([^:]+?)\s*:\s*([\s\S]+)$/i);
-  if (!roster && !free && !remind && !auto) return null;
-  const name = (auto || remind || roster || free)[1];
+  const pollIn = text.match(/^\s*(?:poll|peiling)\s+(?:in|naar)\s+(?:de\s+groep\s+)?([^:]+?)\s*:\s*([\s\S]+)$/i);
+  if (!roster && !free && !remind && !auto && !pollIn) return null;
+  const name = (pollIn || auto || remind || roster || free)[1];
   let found;
   try {
     found = await findGroup(sock, name);
@@ -617,6 +621,12 @@ async function ownerGroupCommand(sock, m) {
   if (!found.length) return null;
   if (found.length > 1) return `Meerdere groepen passen: ${found.map((g) => g.subject).join(", ")}. Wees iets preciezer.`;
   const group = found[0];
+  if (pollIn) {
+    const poll = parsePoll(`poll: ${pollIn[2]}`);
+    if (!poll) return "Gebruik: poll in Lange Leidse: wie eet er vanavond mee?";
+    await sock.sendMessage(group.id, { poll });
+    return `📊 Peiling gestuurd naar ${group.subject}.`;
+  }
   if (auto) {
     try {
       const res = await fetch(`http://127.0.0.1:${PORT}/api/roostergroep`, {
@@ -689,6 +699,46 @@ async function callBot(path, body) {
     signal: AbortSignal.timeout(120_000),
   });
   return ((await res.json()).antwoorden || [])[0] || "Geen antwoord van de bot.";
+}
+
+// ---------- Peilingen ----------
+// "@bot poll: wie eet er vanavond mee?"            -> Ja / Nee
+// "@bot poll: pizza of pasta? pizza, pasta, wok"   -> eigen opties (max 12)
+// Privé aan de bot: "poll in Lange Leidse: wie eet er mee?"
+// WhatsApp telt de stemmen zelf; iedereen ziet de uitslag in de peiling.
+
+function parsePoll(text) {
+  const m = String(text).match(/^\s*(?:poll|peiling|stemming)\s*:?\s+([\s\S]+)$/i);
+  if (!m) return null;
+  const rest = m[1].trim();
+  let name = rest, opts = "";
+  const q = rest.indexOf("?");
+  const colon = rest.indexOf(":");
+  if (q >= 0) { name = rest.slice(0, q + 1); opts = rest.slice(q + 1); }
+  else if (colon >= 0) { name = rest.slice(0, colon); opts = rest.slice(colon + 1); }
+  name = name.trim();
+  let values = opts.split(/\s*(?:,|;|\/|\n|\s+of\s+)\s*/i)
+    .map((v) => v.trim().replace(/[.!]+$/, "").slice(0, 100)).filter(Boolean);
+  values = [...new Set(values)].slice(0, 12);
+  if (values.length < 2) values = ["Ja", "Nee"];
+  if (!name) return null;
+  return { name: name.slice(0, 250), values, selectableCount: 1 };
+}
+
+async function groupPollCommand(sock, m, jid, numbers, owner) {
+  const poll = parsePoll(stripMentions(messageText(m)));
+  if (!poll) return false;
+  if (!owner) {
+    const rang = rankOf(numbers);
+    if (rang === "ZWART" || !(rang || houseGroups.has(jid))) return true;
+    const check = guestAllowed(numbers[0] || jidId(m.key.participant), rang ? RANKS[rang].max : GUEST_MAX, messageText(m));
+    if (check !== "ok") {
+      if (check !== "stil") await sock.sendMessage(jid, { text: check }, { quoted: m });
+      return true;
+    }
+  }
+  await sock.sendMessage(jid, { poll });
+  return true;
 }
 
 async function groupReminderCommand(sock, m, jid, numbers, owner) {
@@ -791,6 +841,12 @@ function guestAllowed(id, max = GUEST_MAX, text = "") {
   return "ok";
 }
 
+// Groepsnaam, alleen opgehaald als het nodig is (verjaardagen).
+async function groupName(sock, jid, text) {
+  if (!jid.endsWith("@g.us") || !/verjaardag|jarig/i.test(text)) return "";
+  try { return (await sock.groupMetadata(jid)).subject || ""; } catch { return ""; }
+}
+
 async function handleGuest(sock, m, jid, id, max, owner = false) {
   const check = owner ? "ok" : guestAllowed(id, max, messageText(m));
   if (check === "stil") return;
@@ -809,7 +865,8 @@ async function handleGuest(sock, m, jid, id, max, owner = false) {
     const res = await fetch(`http://127.0.0.1:${PORT}/api/gast`, {
       method: "POST",
       headers: { "content-type": "application/json", "X-Assistent-Bridge": TOKEN },
-      body: JSON.stringify({ tekst: text, naam: m.pushName || "huisgenoot", eigenaar: owner }),
+      body: JSON.stringify({ tekst: text, naam: m.pushName || "huisgenoot", eigenaar: owner,
+        groep: jid.endsWith("@g.us") ? jid : "", groepnaam: await groupName(sock, jid, text) }),
       signal: AbortSignal.timeout(180_000),
     });
     if (!res.ok) throw new Error(`bot gaf ${res.status}`);
@@ -835,6 +892,7 @@ async function handle(sock, m) {
   if (isGroup) {
     // In groepen reageert de bot alleen als hij aangesproken wordt (@ of reactie op hem).
     if (!addressesBot(sock, m)) return;
+    if (await groupPollCommand(sock, m, jid, numbers, allowed)) return;
     if (await groupReminderCommand(sock, m, jid, numbers, allowed)) return;
     if (allowed) {
       const cmd = stripMentions(messageText(m)).toLowerCase().match(/^huisgroep\s+(aan|uit)[.!]?$/);
@@ -885,15 +943,17 @@ async function handle(sock, m) {
 
   const c = m.message;
   const text = isGroup ? stripMentions(messageText(m)) : messageText(m);
-  const image = c.imageMessage || (c.documentMessage?.mimetype?.startsWith("image/") ? c.documentMessage : null);
+  const docMsg = c.documentMessage || c.documentWithCaptionMessage?.message?.documentMessage;
+  const image = c.imageMessage || (docMsg?.mimetype?.startsWith("image/") ? docMsg : null);
+  const pdf = !isGroup && docMsg?.mimetype === "application/pdf" ? docMsg : null;
   const audio = c.audioMessage;
   await sock.readMessages([m.key]);
 
   let body;
-  if (image || audio) {
-    const media = image || audio;
-    if (Number(media.fileLength || 0) > MAX_MEDIA) {
-      await sock.sendMessage(jid, { text: "Dat bestand is te groot (max 7 MB)." }, { quoted: m });
+  if (image || audio || pdf) {
+    const media = image || audio || pdf;
+    if (Number(media.fileLength || 0) > (pdf ? MAX_DOC : MAX_MEDIA)) {
+      await sock.sendMessage(jid, { text: `Dat bestand is te groot (max ${pdf ? 10 : 7} MB).` }, { quoted: m });
       return;
     }
     let data;
@@ -903,14 +963,16 @@ async function handle(sock, m) {
       await sock.sendMessage(jid, { text: `Kon het bestand niet ophalen (${e.message}).` }, { quoted: m });
       return;
     }
-    body = image
+    body = pdf
+      ? { soort: "document", tekst: text, mime: "application/pdf", data: data.toString("base64") }
+      : image
       ? { soort: "foto", tekst: text, mime: image.mimetype || "image/jpeg", data: data.toString("base64") }
       : { soort: "spraak", mime: (audio.mimetype || "audio/ogg").split(";")[0], seconden: audio.seconds || 0,
           data: data.toString("base64") };
   } else if (text) {
     body = { soort: "tekst", tekst: text };
   } else {
-    await sock.sendMessage(jid, { text: "Ik kan tekst, foto's en spraakberichten verwerken." }, { quoted: m });
+    await sock.sendMessage(jid, { text: "Ik kan tekst, foto's, PDF's en spraakberichten verwerken." }, { quoted: m });
     return;
   }
 
@@ -919,16 +981,25 @@ async function handle(sock, m) {
   try {
     out = await askBot(body);
   } catch (e) {
-    out = { texts: [`Er ging iets mis met de assistent (${e.message}). Telegram werkt mogelijk wel.`], voices: [] };
+    out = { texts: [`Er ging iets mis met de assistent (${e.message}). Telegram werkt mogelijk wel.`], voices: [], docs: [] };
   }
   await sock.sendPresenceUpdate("paused", jid);
-  const texts = out.texts.length || out.voices.length ? out.texts : ["(geen antwoord)"];
+  const texts = out.texts.length || out.voices.length || out.docs.length ? out.texts : ["(geen antwoord)"];
   for (const [i, r] of texts.entries()) {
     // In een groep het eerste antwoord als reactie op jouw bericht, zodat duidelijk is waar het bij hoort.
     await sock.sendMessage(jid, { text: toWhatsApp(r) }, isGroup && i === 0 ? { quoted: m } : undefined);
   }
   for (const v of out.voices) await sendVoice(jid, v);
+  for (const d of out.docs) {
+    // Bestand uit de kluis terug (alleen in jouw privéchat).
+    await sock.sendMessage(jid, { document: Buffer.from(d.data, "base64"), fileName: d.naam,
+      mimetype: DOC_MIME[(d.naam.match(/\.\w+$/) || [".pdf"])[0].toLowerCase()] || "application/octet-stream",
+      caption: d.tekst || undefined });
+  }
 }
+
+const DOC_MIME = { ".pdf": "application/pdf", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+  ".webp": "image/webp", ".heic": "image/heic" };
 
 function fatal(e) {
   say(`Fout: ${e.stack || e}`);
