@@ -197,8 +197,11 @@ function startPushServer() {
     try {
       const body = JSON.parse(raw || "{}");
       // Standaard naar jou; de bot mag ook naar een groep sturen (groepsherinneringen).
-      const jid = typeof body.naar === "string" && body.naar.endsWith("@g.us") ? body.naar : `${ALLOWED[0]}@s.whatsapp.net`;
-      if (jid.endsWith("@g.us")) {
+      // Een persoon mag alleen als die toegang heeft (rang A, B of C), nooit iemand op zwart of een onbekende.
+      const person = typeof body.naar === "string" && body.naar.endsWith("@s.whatsapp.net")
+        && (() => { const r = rankOf([digits(body.naar.split("@")[0])]); return r && r !== "ZWART"; })();
+      const jid = typeof body.naar === "string" && (body.naar.endsWith("@g.us") || person) ? body.naar : `${ALLOWED[0]}@s.whatsapp.net`;
+      if (jid !== `${ALLOWED[0]}@s.whatsapp.net`) {
         // Naar een groep: meteen "ok" zeggen en op de achtergrond sturen (nachtrust kan wachten).
         done(200, "ingepland");
         current.sendMessage(jid, { text: toWhatsApp(body.tekst || "") })
@@ -580,6 +583,89 @@ function parseRank(word) {
 }
 
 // Beheerberichten van de eigenaar. Geeft een antwoord, of null als het geen beheerbericht is.
+// ---------- Automatische antwoorden ----------
+// Jij stelt privé in: als Jan stuurt "wie heeft iets nodig van de AH" antwoord "27 stroopwafels"
+// (ook: als iedereen stuurt ..., als 0612345678 stuurt ...). Bekijken: autoantwoorden.
+// Weghalen: autoantwoord weg 2. Werkt in privéchats met de bot en in groepen, ook zonder @.
+// De bot vergelijkt berichten alleen met jouw regels, op deze laptop; er wordt niets bewaard
+// en niets gaat naar Gemini. Per regel per chat hooguit één antwoord per 10 minuten.
+
+const AUTO_FILE = "/opt/assistent/data/whatsapp-autoantwoord.json";
+const AUTO_MAX = 30;
+let autoRules = [];
+try { autoRules = JSON.parse(fs.readFileSync(AUTO_FILE, "utf8")); } catch {}
+const autoLast = new Map();   // "regel|chat" -> tijdstip
+
+function saveAuto() {
+  try { fs.writeFileSync(AUTO_FILE, JSON.stringify(autoRules, null, 1)); } catch (e) { say(`Autoantwoord opslaan mislukt: ${e.message}`); }
+}
+
+function normText(t) {
+  return String(t || "").toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function autoMatches(rule, text) {
+  const msg = normText(text), trig = normText(rule.tekst);
+  if (!msg || !trig) return false;
+  if ((" " + msg + " ").includes(" " + trig + " ")) return true;   // hele woorden
+  // Kleine verschillen mogen ("wie heeft er iets nodig van de ah?"): 80% van de woorden moet erin staan.
+  const words = trig.split(" ").filter((w) => w.length > 1);
+  const have = new Set(msg.split(" "));
+  return words.length >= 3 && words.filter((w) => have.has(w)).length / words.length >= 0.8;
+}
+
+function autoWho(rule) {
+  return rule.wie === "*" ? "iedereen" : /^\d+$/.test(rule.wie) ? `+${rule.wie}` : rule.wie;
+}
+
+function ownerAutoCommand(m) {
+  const text = messageText(m);
+  if (/^\s*auto\s*antwoorden\s*\??\s*$/i.test(text)) {
+    if (!autoRules.length) return 'Nog geen automatische antwoorden. Voorbeeld: als Jan stuurt "wie heeft iets nodig van de AH" antwoord "27 stroopwafels"';
+    return "🤖 Automatische antwoorden:\n" + autoRules.map((r, i) =>
+      `${i + 1}. als ${autoWho(r)} stuurt "${r.tekst}" → "${r.antwoord}"`).join("\n") + "\n\nWeghalen: autoantwoord weg 2";
+  }
+  const del = text.match(/^\s*auto\s*antwoord\s+(?:weg|verwijder|wis)\s+(\d+)\s*$/i);
+  if (del) {
+    const r = autoRules[Number(del[1]) - 1];
+    if (!r) return "Dat nummer bestaat niet. Kijk bij: autoantwoorden";
+    autoRules = autoRules.filter((x) => x !== r);
+    saveAuto();
+    return `Weggehaald: als ${autoWho(r)} stuurt "${r.tekst}".`;
+  }
+  const set = text.match(/^\s*als\s+(.+?)\s+(?:stuurt|zegt|vraagt|appt|typt)\s*:?\s*["“”'‘’]?([\s\S]+?)["“”'‘’]?\s*,?\s+(?:antwoord|zeg|stuur)\s*:?\s*["“”'‘’]?([\s\S]+?)["“”'‘’]?\s*$/i);
+  if (!set) return null;
+  let wie = set[1].trim().replace(/^(?:de\s+|het\s+)/i, "");
+  if (/^(iemand|iedereen|wie dan ook|een persoon|elke persoon)$/i.test(wie)) wie = "*";
+  else if (/^[+\d][\d\s-]{7,}$/.test(wie)) wie = normalizeNumber(wie);
+  else wie = wie.toLowerCase().slice(0, 40);
+  const tekst = set[2].trim().slice(0, 200), antwoord = set[3].trim().slice(0, 1000);
+  if (normText(tekst).length < 2) return "Die tekst is te kort om op te reageren.";
+  if (autoRules.length >= AUTO_MAX) return `Je hebt al ${AUTO_MAX} automatische antwoorden. Haal er eerst een weg.`;
+  autoRules.push({ wie, tekst, antwoord });
+  saveAuto();
+  return `✅ Automatisch antwoord: als ${autoWho({ wie })} stuurt "${tekst}", antwoord ik "${antwoord}".\n(Alles zien: autoantwoorden)`;
+}
+
+async function autoReply(sock, m, jid, numbers) {
+  if (!autoRules.length) return false;
+  const text = stripMentions(messageText(m));
+  if (!text) return false;
+  const name = String(m.pushName || "").toLowerCase();
+  for (const [i, r] of autoRules.entries()) {
+    const fromOk = r.wie === "*" || numbers.includes(r.wie) || (name && !/^\d+$/.test(r.wie) && name.includes(r.wie));
+    if (!fromOk || !autoMatches(r, text)) continue;
+    const key = `${r.tekst}|${jid}`;
+    if (Date.now() - (autoLast.get(key) || 0) < 600_000) return true;
+    autoLast.set(key, Date.now());
+    say(`Automatisch antwoord ${i + 1} in ${jid}.`);
+    await sock.sendMessage(jid, { text: toWhatsApp(r.antwoord) }, { quoted: m });
+    return true;
+  }
+  return false;
+}
+
 function ownerAccessCommand(m) {
   const c = m.message || {};
   const card = c.contactMessage || c.contactsArrayMessage?.contacts?.[0];
@@ -626,10 +712,145 @@ function ownerAccessCommand(m) {
 
 async function findGroup(sock, name) {
   const groups = Object.values(await sock.groupFetchAllParticipating());
-  const want = name.trim().toLowerCase();
+  const want = name.trim().toLowerCase().replace(/^de\s+/, "");
+  if (/^(huisgroep|huis)$/.test(want) && houseGroups.size) {
+    const house = groups.filter((g) => houseGroups.has(g.id));
+    if (house.length) return house;
+  }
   const exact = groups.filter((g) => (g.subject || "").toLowerCase() === want);
   const partial = groups.filter((g) => (g.subject || "").toLowerCase().includes(want));
   return exact.length ? exact : partial;
+}
+
+// ---------- Plannen: bericht inplannen, iemand herinneren, rondvraag ----------
+// "stuur morgen om 9 naar de huisgroep: vergeet de huur niet"   (ook naar iemand met toegang)
+// "herinner Jan vrijdag om 18:00 aan de vuilnis"                 (Jan moet toegang hebben)
+// "vraag in de huisgroep wie zaterdag kan"  of  "vraag in Lange Leidse tot 20:00: wie eet er mee?"
+//   -> de bot stelt de vraag, verzamelt de antwoorden (standaard 3 uur) en stuurt jou een overzicht.
+// "stop rondvraag" -> nu afronden.
+
+function findPerson(name) {
+  const want = String(name).trim().toLowerCase();
+  if (/^[+\d][\d\s-]{7,}$/.test(want)) {
+    const id = normalizeNumber(want);
+    return access[id] && access[id].rang !== "ZWART" ? [{ id, naam: access[id].naam || `+${id}` }] : [];
+  }
+  return Object.entries(access)
+    .filter(([, a]) => a.rang !== "ZWART" && a.naam && a.naam.toLowerCase().split(/\s+/).concat(a.naam.toLowerCase()).includes(want))
+    .map(([id, a]) => ({ id, naam: a.naam }));
+}
+
+async function findTarget(sock, name) {
+  const people = findPerson(name);
+  if (people.length) return people.map((p) => ({ id: `${p.id}@s.whatsapp.net`, subject: p.naam, persoon: true }));
+  return findGroup(sock, name);
+}
+
+const ROUND_FILE = "/opt/assistent/data/whatsapp-rondvraag.json";
+let rounds = [];
+try { rounds = JSON.parse(fs.readFileSync(ROUND_FILE, "utf8")); } catch {}
+function saveRounds() {
+  try { fs.writeFileSync(ROUND_FILE, JSON.stringify(rounds)); } catch (e) { say(`Rondvraag opslaan mislukt: ${e.message}`); }
+}
+
+function roundCollect(m, jid, numbers) {
+  const r = rounds.find((x) => x.jid === jid);
+  if (!r || m.key.fromMe) return;
+  const tekst = stripMentions(messageText(m));
+  if (!tekst || r.antwoorden.length >= 150) return;
+  r.antwoorden.push({ naam: m.pushName || numbers[0] || "iemand", tekst: tekst.slice(0, 300) });
+  saveRounds();
+}
+
+async function roundFinish(r) {
+  rounds = rounds.filter((x) => x !== r);
+  saveRounds();
+  let text;
+  try {
+    text = await callBot("/api/rondvraag", { vraag: r.vraag, groep: r.naam, antwoorden: r.antwoorden });
+  } catch (e) {
+    text = `📣 Rondvraag in ${r.naam} klaar, maar samenvatten lukte niet (${e.message}). ` +
+      r.antwoorden.map((a) => `${a.naam}: ${a.tekst}`).join(" | ").slice(0, 1500);
+  }
+  if (current && connected) await current.sendMessage(`${ALLOWED[0]}@s.whatsapp.net`, { text: toWhatsApp(text) });
+}
+
+setInterval(() => {
+  for (const r of rounds.filter((x) => x.tot <= Date.now())) {
+    roundFinish(r).catch((e) => say(`Rondvraag afronden mislukt: ${e.message}`));
+  }
+}, 60_000);
+
+function untilTime(hhmm) {
+  if (!hhmm) return Date.now() + 3 * 3600_000;
+  const [h, mi] = hhmm.replace(".", ":").split(":").map(Number);
+  const now = new Date();
+  const local = new Date(now.toLocaleString("en-US", { timeZone: "Europe/Amsterdam" }));
+  const target = new Date(local);
+  target.setHours(h, mi || 0, 0, 0);
+  if (target <= local) target.setDate(target.getDate() + 1);
+  return Date.now() + (target - local);
+}
+
+async function ownerPlanCommand(sock, m) {
+  const text = messageText(m).trim();
+  if (/^stop\s+(?:de\s+)?rondvraag\s*[.!]?$/i.test(text)) {
+    if (!rounds.length) return "Er loopt geen rondvraag.";
+    const r = rounds[rounds.length - 1];
+    await roundFinish(r);
+    return `✅ Rondvraag in ${r.naam} afgerond.`;
+  }
+  const ask = text.match(/^vraag\s+(?:in|aan)\s+(?:de\s+groep\s+)?(.+?)(?:\s+tot\s+(\d{1,2}(?:[:.]\d{2})?))?\s*:\s*([\s\S]+)$/i)
+    || text.match(/^vraag\s+(?:in|aan)\s+(?:de\s+groep\s+)?(\S+(?:\s\S+)?)()\s+((?:wie|of|wat|wanneer|hoeveel|welke|waar)\b[\s\S]+?)(?:\s+en\s+(?:meld|laat|vertel|zeg|stuur)\b[\s\S]*)?$/i);
+  const plan = !ask && text.match(/^(?:stuur|zeg)\s+(.+?)\s+(?:naar|in|tegen)\s+(?:de\s+groep\s+)?([^:]+?)\s*:\s*([\s\S]+)$/i);
+  // "herinner Lange Leidse: ..." (met dubbele punt) is een groepsherinnering, die regelt ownerGroupCommand.
+  const remind = !ask && !plan && !/^herinner\s+[^:]+:(?!\d)/i.test(text) && text.match(/^herinner\s+(?!me\b|mij\b|ons\b|de\s+groep\b)([^\s:]+)\s+([^:][\s\S]+)$/i);
+  if (!ask && !plan && !remind) return null;
+  let found;
+  try {
+    found = ask ? await findGroup(sock, ask[1]) : plan ? await findTarget(sock, plan[2]) : findPerson(remind[1])
+      .map((p) => ({ id: `${p.id}@s.whatsapp.net`, subject: p.naam, persoon: true }));
+  } catch (e) {
+    return `Kon de groepen niet ophalen (${e.message}).`;
+  }
+  if (!found.length) {
+    if (remind) {
+      // "herinner morgen ..." is voor jezelf (gaat naar de bot). Lijkt het op een naam of nummer, dan zeggen we het.
+      const w = remind[1];
+      const timeWord = /^(morgen|vandaag|overmorgen|vanavond|vanmiddag|vanochtend|vannacht|straks|zo|om|over|elke|iedere|elk|volgende|komende|deze|aan|dat|het|de|een|in|op|eens|nog|even|maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|ma|di|wo|do|vr|za|zo)$/i;
+      if (timeWord.test(w) || !(/^[A-ZÀ-Ý]/.test(w) || /^[+\d][\d-]{7,}$/.test(w))) return null;
+      return `${w} heeft nog geen toegang tot de bot, dus ik kan ${w} geen herinnering sturen. ` +
+        `Stuur eerst het contact van ${w} hierheen en kies een rang (bijvoorbeeld C).`;
+    }
+    return `Ik vind geen groep of persoon "${(ask || plan)[ask ? 1 : 2]}". Personen moeten toegang hebben (toegang 06... B).`;
+  }
+  if (found.length > 1) return `Meerdere passen: ${found.map((g) => g.subject).join(", ")}. Wees iets preciezer.`;
+  const target = found[0];
+  if (ask) {
+    if (rounds.some((r) => r.jid === target.id)) return `Er loopt al een rondvraag in ${target.subject}. Stop die eerst met: stop rondvraag`;
+    let vraag = ask[3].trim().replace(/[.!]+$/, "");
+    if (!vraag.endsWith("?")) vraag += "?";
+    vraag = vraag[0].toUpperCase() + vraag.slice(1);
+    const tot = untilTime(ask[2]);
+    rounds.push({ jid: target.id, naam: target.subject, vraag, tot, antwoorden: [] });
+    saveRounds();
+    const klok = new Date(tot).toLocaleTimeString("nl-NL", { timeZone: "Europe/Amsterdam", hour: "2-digit", minute: "2-digit" });
+    await sock.sendMessage(target.id, { text: `📣 Rondvraag: ${vraag}\n(Antwoord gewoon hier in de groep, tot ${klok}.)` });
+    return `📣 Gevraagd in ${target.subject}. Om ${klok} krijg je het overzicht (eerder: stop rondvraag).`;
+  }
+  try {
+    if (plan && /^(dit|dat|het|even|nu|meteen|direct)$/i.test(plan[1].trim())) {
+      await sock.sendMessage(target.id, { text: toWhatsApp(plan[3].trim()) });
+      return `✅ Gestuurd naar ${target.subject}.`;
+    }
+    if (plan) {
+      return await callBot("/api/groepherinnering", { jid: target.id, naam: target.subject,
+        tekst: `herinner me ${plan[1]} bericht`, bericht: plan[3].trim() });
+    }
+    return await callBot("/api/groepherinnering", { jid: target.id, naam: target.subject, tekst: `herinner me ${remind[2].trim()}` });
+  } catch (e) {
+    return `Dat lukte niet (${e.message}).`;
+  }
 }
 
 async function ownerGroupCommand(sock, m) {
@@ -925,6 +1146,11 @@ async function handle(sock, m) {
   const numbers = senderNumbers(m.key);
   const allowed = numbers.some((n) => ALLOWED.includes(n));
 
+  // Automatische antwoorden (jouw regels). Niet voor jouw eigen privéberichten (daar stel je ze in)
+  // en niet voor geblokkeerde afzenders.
+  if (isGroup) roundCollect(m, jid, numbers);   // loopt er een rondvraag in deze groep, dan telt elk bericht mee
+  if (!(allowed && !isGroup) && rankOf(numbers) !== "ZWART" && (await autoReply(sock, m, jid, numbers))) return;
+
   if (isGroup) {
     // In groepen reageert de bot alleen als hij aangesproken wordt (@ of reactie op hem).
     if (!addressesBot(sock, m)) return;
@@ -970,7 +1196,8 @@ async function handle(sock, m) {
 
   // Jouw eigen beheerberichten (toegang, contact delen, naar groep sturen) handelt de brug zelf af.
   if (!isGroup) {
-    const reply = (await ownerGroupCommand(sock, m)) || ownerAccessCommand(m);
+    const reply = ownerAutoCommand(m) || (await ownerPlanCommand(sock, m)) || (await ownerGroupCommand(sock, m))
+      || ownerAccessCommand(m);
     if (reply) {
       await sock.sendMessage(jid, { text: reply });
       return;
