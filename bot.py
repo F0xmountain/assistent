@@ -3178,6 +3178,8 @@ async def api_gast(request):
         owner = bool(body.get("eigenaar"))   # jij in een groep: rooster aanpassen mag, persoonlijke data niet
         who = OWNER_NAME or name if owner else name
         answer = roster_command(text, who, owner=owner) or house_list_command(text, who)
+        if answer is None and len(text) < 60 and (CAN_DO_QUESTION.search(text) or HELP_QUESTION.search(text)):
+            answer = GUEST_CAN_DO_TEXT
         group = str(body.get("groep") or "")
         if answer is None and group.endswith("@g.us"):   # verjaardagen alleen in groepen
             answer = birthday_command(text, group, str(body.get("groepnaam") or ""), name)
@@ -3830,6 +3832,35 @@ def search_sources(response) -> list[str]:
     return names[:3]
 
 
+CAN_DO_QUESTION = re.compile(r"\b(wat\s+(kan|kun)\s+(je|jij)|wat\s+doe\s+je|waar\s+(kan|kun)\s+je\s+mee\s+helpen)\b", re.IGNORECASE)
+CAN_DO_TEXT = (
+    "Hoi! Dit kan ik voor je doen 👇\n\n"
+    "💬 *Vragen*: stel gewoon een vraag, getypt of ingesproken. Ik zoek ook op internet.\n"
+    "📰 *Briefje*: elke ochtend weer, nieuws en je dag. Nu: briefje. Als spraak: luister.\n"
+    "⏰ *Herinneringen*: 'herinner me vrijdag om 9 aan de tandarts'. Zien: lijst.\n"
+    "📆 *Agenda*: 'zet dinsdag 14:00 tandarts in mijn agenda'. Zien: afspraken.\n"
+    "🛒 *Lijstjes*: 'zet melk op de boodschappenlijst'. Zien: boodschappen of taken.\n"
+    "📝 *Notities*: 'onthoud dat mijn fietsslot 4821 is'.\n"
+    "🧠 *Geheugen*: 'onthoud over mij: ik ben vegetariër'. Zien: geheugen.\n"
+    "🧾 *Bonnetjes*: stuur een foto van een bon. Zien: uitgaven.\n"
+    "🗄️ *Kluis*: foto of PDF met 'kluis garantie wasmachine' erbij. Zien: kluis.\n"
+    "🚆 *Trein*: 'ik wil zo de trein van Amsterdam Zuid naar Utrecht'.\n"
+    "🌤️ *Weer*: 'gaat het regenen?' of weer.\n"
+    "🎂 *Verjaardagen*: 'verjaardag mama 12 maart'.\n"
+    "🏠 *Huis*: rooster, 'keuken gedaan', huislijst. In de groep: '@bot poll: wie eet er mee?'.\n"
+    "🔗 *Links en foto's*: stuur ze, ik vat samen of beantwoord je vraag erover.\n\n"
+    "Alle commando's: help"
+)
+GUEST_CAN_DO_TEXT = (
+    "Hoi! Ik ben de huis-assistent 🤖 Dit kan ik voor jullie:\n"
+    "🧹 *Rooster*: 'wie doet deze week de keuken?' of 'keuken gedaan'\n"
+    "🛒 *Huislijst*: 'zet wc-papier op de lijst', 'wat staat er op de lijst'\n"
+    "📊 *Peiling*: 'poll: wie eet er vanavond mee?'\n"
+    "🎂 *Verjaardagen*: 'verjaardag Jan 12 maart', 'verjaardagen'\n"
+    "🚆 *Trein*: 'trein van Amsterdam Zuid naar Utrecht'\n"
+    "💬 Of stel een algemene vraag (ik zoek op internet).\n"
+    "Zet altijd @ voor je bericht."
+)
 HELP_QUESTION = re.compile(r"\b(commando'?s?|commands?|wat kan je|wat kun je|hulp|help)\b", re.IGNORECASE)
 
 
@@ -4060,6 +4091,10 @@ def house_list_command(text: str, who: str):
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
     msg = update.effective_message
+    if len(text) < 60 and CAN_DO_QUESTION.search(text):
+        # *vet* werkt in WhatsApp; in Telegram (zonder opmaak) halen we de sterretjes weg
+        await msg.reply_text(CAN_DO_TEXT if isinstance(msg, WebMsg) else CAN_DO_TEXT.replace("*", ""))
+        return
     if len(text) < 60 and HELP_QUESTION.search(text):
         await msg.reply_text(HELP_TEXT)
         return
