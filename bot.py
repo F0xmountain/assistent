@@ -361,6 +361,8 @@ HELP_TEXT = (
     "Geheugen: 'onthoud over mij: ik ben vegetariër', /geheugen, /geheugen weg 2\n"
     "Kluis: stuur foto of PDF met 'kluis garantie wasmachine', /kluis, /kluis 2 (terugsturen)\n"
     "Trein: 'trein naar Utrecht', 'trein van Leiden naar Utrecht om 8:30', 'vertrek Leiden'\n"
+    "Op tijd weg: afspraken met locatie in je agenda, je krijgt 20 min van tevoren een seintje\n"
+    "Plaatjes: 'maak een plaatje van ...', of foto met 'maak hier een schilderij van'\n"
     "Verjaardagen: 'verjaardag mama 12 maart', 'verjaardagen'\n"
     "/backup: back-up nu naar Telegram (gebeurt ook elke nacht)\n\n"
     "Huisrooster: 'rooster', 'rooster taken: keuken, badkamer', 'rooster mensen: Bas, Jan', "
@@ -2961,11 +2963,15 @@ class WebMsg:
         self.replies: list[str] = []
         self.voices: list[bytes] = []
         self.documents: list[dict] = []
+        self.images: list[dict] = []
         self.text = self.caption = ""
         self.photo = self.document = self.voice = self.audio = None
 
     async def reply_text(self, text, **kwargs) -> None:
         self.replies.append(str(text))
+
+    async def reply_photo(self, photo=b"", caption="", **kwargs) -> None:
+        self.images.append({"data": base64.b64encode(bytes(photo)).decode(), "tekst": caption or ""})
 
     async def reply_document(self, document=b"", filename="bestand", caption="", **kwargs) -> None:
         self.documents.append({"data": base64.b64encode(bytes(document)).decode(), "naam": filename,
@@ -3150,7 +3156,7 @@ async def api_whatsapp(request):
         msg.replies.append(f"Er ging iets mis ({short_reason(exc)}).")
     return jres({"antwoorden": msg.replies,
                  "spraak": [base64.b64encode(v).decode() for v in msg.voices],
-                 "documenten": msg.documents})
+                 "documenten": msg.documents, "fotos": msg.images})
 
 
 GUEST_PROMPT = (
@@ -3177,7 +3183,18 @@ async def api_gast(request):
     try:
         owner = bool(body.get("eigenaar"))   # jij in een groep: rooster aanpassen mag, persoonlijke data niet
         who = OWNER_NAME or name if owner else name
-        answer = roster_command(text, who, owner=owner) or house_list_command(text, who)
+        photo = base64.b64decode(body["data"]) if body.get("data") else None
+        photo_mime = str(body.get("mime") or "image/jpeg")
+        if wants_image(text, bool(photo)):
+            image, info = await make_image(text, photo, photo_mime, who=name, guest=not owner)
+            track("gast")
+            if image is None:
+                return jres({"antwoorden": [info]})
+            return jres({"antwoorden": [], "fotos": [{"data": base64.b64encode(image).decode(),
+                                                      "tekst": info or "🎨"}]})
+        answer = None if photo else (roster_command(text, who, owner=owner) or house_list_command(text, who))
+        if answer is None and len(text) < 60 and (CAN_DO_QUESTION.search(text) or HELP_QUESTION.search(text)):
+            answer = GUEST_CAN_DO_TEXT
         group = str(body.get("groep") or "")
         if answer is None and group.endswith("@g.us"):   # verjaardagen alleen in groepen
             answer = birthday_command(text, group, str(body.get("groepnaam") or ""), name)
@@ -3194,7 +3211,10 @@ async def api_gast(request):
                         weather_now_lines(data) + weather_daypart_lines(data, True))
                 except Exception as exc:
                     log.warning("Weer voor gast mislukt: %s", exc)
-            content = types.Content(role="user", parts=[types.Part(text=text)])
+            parts = [types.Part(text=text)]
+            if photo:
+                parts.insert(0, types.Part.from_bytes(data=photo, mime_type=photo_mime))
+            content = types.Content(role="user", parts=parts)
             response = await generate_with_search([content], system)
             answer = (response.text or "").strip() or "(Geen antwoord.)"
             sources = search_sources(response)
@@ -3764,6 +3784,9 @@ async def ask_gemini(chat_id: int, question: str) -> str:
         )
 
     system += profile_context()
+    if TRAIN_HINT.search(question):
+        system += (" Verzin nooit trein- of vertrektijden. Heb je ze niet, zeg dan dat de eigenaar "
+                   "'trein van A naar B' kan sturen voor de echte tijden van NS.")
     vault = vault_matches(question)
     if VAULT_WORDS.search(question) and not vault:
         vault = load_json(VAULT_FILE)[-30:]
@@ -3827,6 +3850,38 @@ def search_sources(response) -> list[str]:
     return names[:3]
 
 
+CAN_DO_QUESTION = re.compile(r"\b(wat\s+(kan|kun)\s+(je|jij)|wat\s+doe\s+je|waar\s+(kan|kun)\s+je\s+mee\s+helpen)\b", re.IGNORECASE)
+CAN_DO_TEXT = (
+    "Hoi! Dit kan ik voor je doen 👇\n\n"
+    "💬 *Vragen*: stel gewoon een vraag, getypt of ingesproken. Ik zoek ook op internet.\n"
+    "📰 *Briefje*: elke ochtend weer, nieuws en je dag. Nu: briefje. Als spraak: luister.\n"
+    "⏰ *Herinneringen*: 'herinner me vrijdag om 9 aan de tandarts'. Zien: lijst.\n"
+    "📆 *Agenda*: 'zet dinsdag 14:00 tandarts in mijn agenda'. Zien: afspraken.\n"
+    "🛒 *Lijstjes*: 'zet melk op de boodschappenlijst'. Zien: boodschappen of taken.\n"
+    "📝 *Notities*: 'onthoud dat mijn fietsslot 4821 is'.\n"
+    "🧠 *Geheugen*: 'onthoud over mij: ik ben vegetariër'. Zien: geheugen.\n"
+    "🧾 *Bonnetjes*: stuur een foto van een bon. Zien: uitgaven.\n"
+    "🗄️ *Kluis*: foto of PDF met 'kluis garantie wasmachine' erbij. Zien: kluis.\n"
+    "🚆 *Trein*: 'ik wil zo de trein van Amsterdam Zuid naar Utrecht'.\n"
+    "🔮 *Op tijd weg*: staat er een afspraak met locatie in je agenda, dan app ik je wanneer je weg moet (met trein en regen).\n"
+    "🎨 *Plaatjes*: 'maak een plaatje van een kat op een skateboard', of een foto met 'maak hier een schilderij van'.\n"
+    "🌤️ *Weer*: 'gaat het regenen?' of weer.\n"
+    "🎂 *Verjaardagen*: 'verjaardag mama 12 maart'.\n"
+    "🏠 *Huis*: rooster, 'keuken gedaan', huislijst. In de groep: '@bot poll: wie eet er mee?'.\n"
+    "🔗 *Links en foto's*: stuur ze, ik vat samen of beantwoord je vraag erover.\n\n"
+    "Alle commando's: help"
+)
+GUEST_CAN_DO_TEXT = (
+    "Hoi! Ik ben de huis-assistent 🤖 Dit kan ik voor jullie:\n"
+    "🧹 *Rooster*: 'wie doet deze week de keuken?' of 'keuken gedaan'\n"
+    "🛒 *Huislijst*: 'zet wc-papier op de lijst', 'wat staat er op de lijst'\n"
+    "📊 *Peiling*: 'poll: wie eet er vanavond mee?'\n"
+    "🎨 *Plaatjes*: stuur een foto (of reageer erop) met '@bot maak hier een schilderij van', of 'maak een meme van ...' (3 per dag)\n"
+    "🎂 *Verjaardagen*: 'verjaardag Jan 12 maart', 'verjaardagen'\n"
+    "🚆 *Trein*: 'trein van Amsterdam Zuid naar Utrecht'\n"
+    "💬 Of stel een algemene vraag (ik zoek op internet).\n"
+    "Zet altijd @ voor je bericht."
+)
 HELP_QUESTION = re.compile(r"\b(commando'?s?|commands?|wat kan je|wat kun je|hulp|help)\b", re.IGNORECASE)
 
 
@@ -4057,6 +4112,10 @@ def house_list_command(text: str, who: str):
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
     msg = update.effective_message
+    if len(text) < 60 and CAN_DO_QUESTION.search(text):
+        # *vet* werkt in WhatsApp; in Telegram (zonder opmaak) halen we de sterretjes weg
+        await msg.reply_text(CAN_DO_TEXT if isinstance(msg, WebMsg) else CAN_DO_TEXT.replace("*", ""))
+        return
     if len(text) < 60 and HELP_QUESTION.search(text):
         await msg.reply_text(HELP_TEXT)
         return
@@ -4075,9 +4134,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
         await msg.reply_text(roster_answer)
         return
     await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
-    train = await train_command(text)
+    if wants_image(text, False):
+        await reply_image(msg, text)
+        return
+    train = await train_command(text) or await train_natural(msg.chat_id, text)
     if train:
         await msg.reply_text(train)
+        remember(msg.chat_id, text, train)
         return
 
     url_match = URL_RE.search(text)
@@ -4191,6 +4254,9 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         vault = VAULT_CAPTION.match(caption)
         if vault:
             await vault_store(msg, image, mime, vault.group(1).strip())
+            return
+        if caption and wants_image(caption, True):
+            await reply_image(msg, caption, image, mime)
             return
         if caption and GCAL_HINT.search(caption):
             try:
@@ -4804,7 +4870,12 @@ async def train_trips(van: str, naar: str, soort: str = "", tijd: str = "") -> s
         if (soort or "").lower() in ("voor", "aankomst"):
             params["searchForArrival"] = "true"
     data = await ns_get("/reisinformatie-api/api/v3/trips", params)
-    trips = [t for t in data.get("trips") or [] if t.get("legs")][:4]
+    trips = [t for t in data.get("trips") or [] if t.get("legs")]
+    if not tijd:   # geen treinen tonen die al weg zijn
+        soon = datetime.now(TZ) - timedelta(minutes=1)
+        trips = [t for t in trips if (ns_time(t["legs"][0]["origin"].get("actualDateTime", "")
+                                              or t["legs"][0]["origin"].get("plannedDateTime", "")) or soon) >= soon]
+    trips = trips[:4]
     if not trips:
         return f"Geen reizen gevonden van {from_name} naar {to_name}."
     lines = [f"🚆 {from_name} → {to_name}"]
@@ -4868,6 +4939,56 @@ async def train_command(text: str) -> str | None:
         return f"Treininfo ophalen lukte niet ({short_reason(exc)})."
 
 
+# Gewone zinnen ("ik wil zo de trein van Amsterdam Zuid naar Utrecht", "komende tijden")
+# leest Gemini eerst uit; daarna haalt de bot de echte tijden bij NS op. Gemini verzint ze dus nooit.
+TRAIN_HINT = re.compile(r"\b(tr[ae]?[iw]n\w*|treinen|ns|sprinter|intercity|spoor|vertrek\w*|overstap\w*|station)\b"
+                        r"|\bvan\s+\S.*\bnaar\s+\S", re.IGNORECASE)
+TRAIN_EXTRACT_PROMPT = (
+    "Je leest een bericht (met het gesprek ervoor) aan een assistent. Gaat het over treintijden of een "
+    "treinreis in Nederland of net over de grens, nu of op een tijdstip? Geef JSON: {\"trein\": true/false, "
+    "\"soort\": \"reis\" (van A naar B) of \"vertrek\" (vertrektijden van één station), \"van\": volledige "
+    "stationsnaam of \"\", \"naar\": volledige stationsnaam of \"\", \"tijd\": \"HH:MM\" of \"\" (leeg = nu), "
+    "\"aankomst\": true als de tijd een aankomsttijd is}. Schrijf afkortingen voluit (ams zuid = Amsterdam "
+    "Zuid, utrecht = Utrecht Centraal, adam cs = Amsterdam Centraal). Een vervolgvraag zoals 'komende "
+    "tijden' of 'en later?' hoort bij de vorige treinvraag: neem dan die stations over. Typfouten mogen. "
+    "Geen treinvraag (bijvoorbeeld een afspraak verzetten van maandag naar dinsdag): trein false."
+)
+
+
+async def train_natural(chat_id: int, text: str) -> str | None:
+    """Treinvraag in gewone taal: Gemini leest de stations uit, NS geeft de echte tijden."""
+    if not NS_API_KEY:
+        return None
+    hist = [c for c in history[chat_id] if c.parts]
+    last_user = next((c.parts[0].text or "" for c in reversed(hist) if c.role == "user"), "")
+    if not TRAIN_HINT.search(text) and not TRAIN_HINT.search(last_user):
+        return None
+    before = "\n".join(f"{'Eigenaar' if c.role == 'user' else 'Assistent'}: {(c.parts[0].text or '')[:300]}"
+                       for c in hist[-4:])
+    try:
+        response = await generate(f"Gesprek ervoor:\n{before or '(geen)'}\n\nNieuw bericht: {text}\n"
+                                  f"Nu: {fmt(datetime.now(TZ))}. Thuisstation: {HOME_STATION}.",
+                                  TRAIN_EXTRACT_PROMPT, json_output=True)
+        data = json.loads(response.text or "{}")
+    except Exception as exc:
+        log.warning("Treinvraag uitlezen mislukt: %s", exc)
+        return None
+    if not data.get("trein"):
+        return None
+    van, naar, tijd = str(data.get("van") or ""), str(data.get("naar") or ""), str(data.get("tijd") or "")
+    if not re.fullmatch(r"\d{1,2}[:.]\d{2}", tijd):
+        tijd = ""
+    try:
+        if data.get("soort") == "vertrek" or not naar:
+            return await train_departures(van or HOME_STATION)
+        return await train_trips(van or HOME_STATION, naar, "aankomst" if data.get("aankomst") else "om", tijd)
+    except LookupError as exc:
+        return str(exc)
+    except Exception as exc:
+        log.warning("NS mislukt: %s", exc)
+        return f"Treininfo ophalen lukte niet ({short_reason(exc)})."
+
+
 async def cmd_trein(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await guard(update):
         return
@@ -4875,6 +4996,259 @@ async def cmd_trein(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     answer = await train_command(text) if context.args else (
         "Gebruik: trein naar Utrecht, trein van Leiden naar Utrecht om 8:30, of vertrek Amsterdam Centraal.")
     await update.effective_message.reply_text(answer or "Dat snap ik niet. Bijvoorbeeld: trein naar Utrecht")
+
+
+# ---------- Foto's maken en bewerken ----------
+# "maak een plaatje van een kat die pizza eet", of een foto sturen (of erop reageren) met
+# "maak hier een renaissance-schilderij van". Werkt privé en in de huisgroep (met @bot).
+# Gebruikt het Gemini-beeldmodel (Nano Banana, betaalde sleutel; een paar cent per plaatje).
+# Limiet: BEELD_MAX_DAG plaatjes per dag in totaal (standaard 25), gasten 3 per persoon.
+
+IMAGE_SETTING = (CONFIG.get("BEELD_MODEL") or "auto").strip()
+IMAGE_MAX_DAY = int(CONFIG.get("BEELD_MAX_DAG") or 25)
+IMAGE_GUEST_MAX = 3
+image_model = ""   # wordt bij het opstarten bepaald
+_image_count: dict = {"dag": "", "totaal": 0, "per": {}}
+IMAGE_GEN_RE = re.compile(
+    r"^\s*(?:@\S+\s+)?(?:maak|teken|genereer|ontwerp|tover)\s+(?:eens\s+)?(?:me\s+|mij\s+|ons\s+)?(?:een\s+)?"
+    r"(?:\w+\s+){0,2}?(?:plaatje|afbeelding|foto|tekening|meme|poster|sticker|logo|cartoon|schilderij|illustratie|"
+    r"portret|kaart|uitnodiging)\b", re.IGNORECASE)
+IMAGE_EDIT_RE = re.compile(r"^\s*(?:@\S+\s+)?(?:maak|bewerk|verander|tover|teken|zet|doe|geef|plak|voeg|verwijder|"
+                           r"haal|vervang|kleur)\b", re.IGNORECASE)
+IMAGE_NOT_RE = re.compile(r"(samenvat|vertaal|uitleg|leg\s+uit|lees|tekst\s+uit|agenda|afspraak|\bbon\b|bonnetje|"
+                          r"lijst|tabel|notitie|herinner|kluis|bewaar)", re.IGNORECASE)
+IMAGE_SAFETY = ("Houd het vriendelijk en geschikt voor een groep huisgenoten: geen naakt, geen geweld, "
+                "geen kwetsende karikaturen. Tekst in het beeld in het Nederlands. ")
+
+
+def wants_image(text: str, has_photo: bool) -> bool:
+    text = text or ""
+    if IMAGE_NOT_RE.search(text):
+        return False
+    return bool(IMAGE_EDIT_RE.match(text)) if has_photo else bool(IMAGE_GEN_RE.match(text))
+
+
+async def detect_image_model() -> str:
+    if IMAGE_SETTING.lower() in ("", "uit", "off", "nee"):
+        return ""
+    if IMAGE_SETTING.lower() != "auto":
+        return IMAGE_SETTING
+    names = []
+    try:
+        async for model in await gemini.aio.models.list():
+            actions = getattr(model, "supported_actions", None) or []
+            name = (model.name or "").removeprefix("models/")
+            if "generateContent" in actions and "image" in name and "imagen" not in name:
+                names.append(name)
+    except Exception as exc:
+        log.warning("Beeldmodellen ophalen mislukt: %s", exc)
+    if not names:
+        return "gemini-3.1-flash-image"
+
+    def score(n: str):
+        return ("preview" not in n and "exp" not in n, "nano-banana" in n or "flash-image" in n,
+                "lite" not in n, "pro" not in n, n)
+    return sorted(names, key=score, reverse=True)[0]
+
+
+def image_allowed(who: str, guest: bool) -> str:
+    """'' als het mag, anders de reden."""
+    today = datetime.now(TZ).date().isoformat()
+    if _image_count["dag"] != today:
+        _image_count.update(dag=today, totaal=0, per={})
+    if not image_model:
+        return "Plaatjes maken staat uit (geen beeldmodel)."
+    if _image_count["totaal"] >= IMAGE_MAX_DAY:
+        return f"Vandaag zijn er al {IMAGE_MAX_DAY} plaatjes gemaakt. Morgen weer!"
+    if guest and _image_count["per"].get(who, 0) >= IMAGE_GUEST_MAX:
+        return f"Je hebt vandaag al {IMAGE_GUEST_MAX} plaatjes laten maken. Morgen weer!"
+    return ""
+
+
+async def make_image(prompt: str, photo: bytes = None, mime: str = "image/jpeg",
+                     who: str = "eigenaar", guest: bool = False) -> tuple[bytes | None, str]:
+    """Maak of bewerk een plaatje. Geeft (png-bytes of None, tekst)."""
+    reason = image_allowed(who, guest)
+    if reason:
+        return None, reason
+    parts = []
+    if photo:
+        parts.append(types.Part.from_bytes(data=photo, mime_type=mime))
+    parts.append(types.Part(text=IMAGE_SAFETY + prompt))
+    config = types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"])
+    try:
+        response = await gemini.aio.models.generate_content(
+            model=image_model, contents=[types.Content(role="user", parts=parts)], config=config)
+    except Exception as exc:
+        log.warning("Plaatje maken mislukt: %s", exc)
+        if "billing" in str(exc).lower() or "free" in str(exc).lower() or "429" in str(exc):
+            return None, "Plaatjes maken lukt niet: daarvoor is een betaalde Gemini-sleutel nodig (of de limiet is op)."
+        return None, f"Plaatje maken lukte niet ({short_reason(exc)})."
+    track("beeld")
+    image, text = None, ""
+    try:
+        for part in response.candidates[0].content.parts:
+            if getattr(part, "inline_data", None) and part.inline_data.data and image is None:
+                image = part.inline_data.data
+            elif part.text:
+                text += part.text
+    except (AttributeError, IndexError, TypeError):
+        pass
+    if image is None:
+        return None, (text.strip()[:300] or "Daar kon ik geen plaatje van maken (misschien tegen de regels).")
+    _image_count["totaal"] += 1
+    _image_count["per"][who] = _image_count["per"].get(who, 0) + 1
+    return image, text.strip()[:300]
+
+
+async def reply_image(msg, prompt: str, photo: bytes = None, mime: str = "image/jpeg") -> None:
+    if not isinstance(msg, WebMsg):
+        try:
+            await msg.get_bot().send_chat_action(chat_id=msg.chat_id, action=ChatAction.UPLOAD_PHOTO)
+        except Exception:
+            pass
+    image, text = await make_image(prompt, photo, mime)
+    if image is None:
+        await msg.reply_text(text)
+        return
+    await msg.reply_photo(photo=image, caption=(text or "🎨")[:1000])
+
+
+# ---------- Vooruitdenken: op tijd weg ----------
+# Elke 5 minuten kijkt de bot naar je Google Agenda. Heeft een afspraak in de komende uren een
+# locatie, dan rekent hij uit wanneer je weg moet (met de trein via NS, of lopend/fietsend in de
+# stad) en appt hij je 20 minuten van tevoren, met vertraging en regen erbij.
+# Instellingen: VOORUIT=uit zet het uit, NAAR_STATION=15 (minuten van huis naar THUISSTATION).
+
+AHEAD_ON = (CONFIG.get("VOORUIT") or "aan").strip().lower() not in ("uit", "nee", "off")
+TO_STATION_MIN = int(CONFIG.get("NAAR_STATION") or 15)
+AHEAD_WARN_MIN = 20
+AHEAD_FILE = DATA_DIR / "vooruit.json"
+HOME_PLACE = (CONFIG.get("WOONPLAATS") or "Amsterdam").strip()
+AHEAD_PROMPT = (
+    "Je plant de reis van je eigenaar naar een afspraak. Hij woont in {plaats}; zijn station is {station}. "
+    "Geef JSON: {{\"reizen\": true/false (false als er geen echte locatie is, bijvoorbeeld online/thuis/Teams), "
+    "\"trein\": true als de plek in een andere stad ligt die je met de trein bereikt, \"station\": het "
+    "NS-station waar hij uitstapt (volledige naam, leeg als geen trein), \"na_station_min\": minuten lopen/OV "
+    "van dat station naar de plek, \"reistijd_min\": als geen trein, minuten fietsen vanaf huis "
+    "(in de stad meestal 10-30)}}."
+)
+
+
+async def plan_trip(ev: dict) -> dict:
+    prompt = AHEAD_PROMPT.format(plaats=HOME_PLACE, station=HOME_STATION)
+    response = await generate(f"Afspraak: {ev.get('summary', '')}\nLocatie: {ev.get('location', '')}",
+                              prompt, json_output=True)
+    data = json.loads(response.text or "{}")
+    return {"reizen": bool(data.get("reizen")), "trein": bool(data.get("trein")) and bool(NS_API_KEY),
+            "station": str(data.get("station") or "")[:60],
+            "na_station": max(0, min(90, int(data.get("na_station_min") or 10))),
+            "reistijd": max(5, min(120, int(data.get("reistijd_min") or 20)))}
+
+
+async def best_train(station: str, arrive_by: datetime) -> dict | None:
+    """Laatste trein die op tijd aankomt, met actuele tijden."""
+    (from_code, _), (to_code, to_name) = await asyncio.gather(ns_station(HOME_STATION), ns_station(station))
+    data = await ns_get("/reisinformatie-api/api/v3/trips", {
+        "fromStation": from_code, "toStation": to_code,
+        "dateTime": arrive_by.isoformat(), "searchForArrival": "true"})
+    best = None
+    for t in data.get("trips") or []:
+        legs = t.get("legs") or []
+        if not legs or str(t.get("status", "")).upper() in ("CANCELLED", "NOT_POSSIBLE") or any(
+                leg.get("cancelled") for leg in legs):
+            continue
+        o, d = legs[0]["origin"], legs[-1]["destination"]
+        dep = ns_time(o.get("actualDateTime", "")) or ns_time(o.get("plannedDateTime", ""))
+        arr = ns_time(d.get("actualDateTime", "")) or ns_time(d.get("plannedDateTime", ""))
+        if not dep or not arr or arr > arrive_by:
+            continue
+        if best is None or dep > best["vertrek"]:
+            best = {"vertrek": dep, "aankomst": arr, "station": to_name,
+                    "tekst": ns_clock(o.get("plannedDateTime", ""), o.get("actualDateTime", "")),
+                    "spoor": o.get("actualTrack") or o.get("plannedTrack") or "?",
+                    "soort": (legs[0].get("product") or {}).get("shortCategoryName") or "trein",
+                    "overstap": t.get("transfers", len(legs) - 1),
+                    "vertraagd": bool(o.get("actualDateTime")) and o.get("actualDateTime") != o.get("plannedDateTime")}
+    return best
+
+
+async def rain_note(when: datetime) -> str:
+    try:
+        rows = hourly_rows(await fetch_forecast())
+    except Exception:
+        return ""
+    near = [r for r in rows if when - timedelta(minutes=30) <= r["dt"] <= when + timedelta(hours=1)]
+    if any(r["prob"] >= 50 or r["mm"] >= 0.3 for r in near):
+        return " Het gaat waarschijnlijk regenen: neem een paraplu of regenjas mee. ☔"
+    if near and min(r["temp"] for r in near) <= 2:
+        return " Het is koud (rond het vriespunt): kleed je warm aan. 🧣"
+    return ""
+
+
+async def ahead_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not (AHEAD_ON and gcal_enabled()):
+        return
+    now = datetime.now(TZ)
+    try:
+        events = await gcal_events(now, now + timedelta(hours=4))
+    except Exception as exc:
+        log.warning("Vooruitdenken: agenda ophalen mislukt: %s", exc)
+        return
+    state = {}
+    try:
+        state = json.loads(AHEAD_FILE.read_text())
+    except (OSError, ValueError):
+        pass
+    state = {k: v for k, v in state.items() if v.get("dag", "") >= (now.date() - timedelta(days=1)).isoformat()}
+    for ev in events:
+        start = (ev.get("start") or {}).get("dateTime")
+        if not start or not (ev.get("location") or "").strip():
+            continue
+        key = f"{ev.get('id')}|{start}"
+        st = state.get(key) or {"dag": now.date().isoformat()}
+        if st.get("gemeld"):
+            continue
+        begin = datetime.fromisoformat(start).astimezone(TZ)
+        if begin <= now:
+            continue
+        try:
+            if "plan" not in st:
+                st["plan"] = await plan_trip(ev)
+            plan = st["plan"]
+            if not plan["reizen"]:
+                st["gemeld"] = True
+            elif plan["trein"] and plan["station"]:
+                train = await best_train(plan["station"], begin - timedelta(minutes=plan["na_station"]))
+                if train:
+                    leave = train["vertrek"] - timedelta(minutes=TO_STATION_MIN)
+                    if now >= leave - timedelta(minutes=AHEAD_WARN_MIN):
+                        mins = max(0, int((leave - now).total_seconds() // 60))
+                        late = " (met vertraging)" if train["vertraagd"] else ""
+                        text = (f"🔮 Over {mins} min moet je weg naar <b>{esc(ev.get('summary', 'je afspraak'))}</b> "
+                                f"om {begin.strftime('%H:%M')}. Pak de {esc(train['soort'])} van {train['tekst']}{late} "
+                                f"vanaf {esc(HOME_STATION)}, spoor {esc(str(train['spoor']))}, aankomst "
+                                f"{esc(train['station'])} {train['aankomst'].strftime('%H:%M')}"
+                                + (f", {train['overstap']}x overstappen" if train["overstap"] else "") + "."
+                                + esc(await rain_note(leave)))
+                        await notify(context.bot, text)
+                        st["gemeld"] = True
+            else:
+                leave = begin - timedelta(minutes=plan["reistijd"] + 5)
+                if now >= leave - timedelta(minutes=AHEAD_WARN_MIN):
+                    mins = max(0, int((leave - now).total_seconds() // 60))
+                    text = (f"🔮 Over {mins} min moet je weg naar <b>{esc(ev.get('summary', 'je afspraak'))}</b> "
+                            f"om {begin.strftime('%H:%M')} ({esc(ev.get('location', ''))}, ongeveer "
+                            f"{plan['reistijd']} min fietsen)." + esc(await rain_note(leave)))
+                    await notify(context.bot, text)
+                    st["gemeld"] = True
+        except Exception as exc:
+            log.warning("Vooruitdenken mislukt voor %s: %s", ev.get("summary"), exc)
+        state[key] = st
+    try:
+        AHEAD_FILE.write_text(json.dumps(state, ensure_ascii=False, default=str))
+    except OSError:
+        pass
 
 
 # ---------- Opstarten ----------
@@ -4906,6 +5280,9 @@ async def on_startup(app: Application) -> None:
     global fallback_model
     fallback_model = await detect_fallback_model()
     log.info("Reservemodel: %s", fallback_model or "geen")
+    global image_model
+    image_model = await detect_image_model()
+    log.info("Beeldmodel: %s", image_model or "uit")
 
     if not ALLOWED_USER_ID:
         return
@@ -4932,6 +5309,7 @@ async def on_startup(app: Application) -> None:
     next_hour = (datetime.now(TZ) + timedelta(hours=1)).replace(minute=0, second=5, microsecond=0)
     app.job_queue.run_repeating(roster_post_job, interval=3600, first=next_hour, name="rooster-groep")
     app.job_queue.run_repeating(health_job, interval=900, first=60, name="bewaking")
+    app.job_queue.run_repeating(ahead_job, interval=300, first=90, name="vooruit")
     app.job_queue.run_daily(memory_job, time=dtime(3, 15, tzinfo=TZ), name="geheugen")
     app.job_queue.run_daily(backup_job, time=dtime(3, 30, tzinfo=TZ), name="backup")
     app.job_queue.run_daily(birthday_job, time=dtime(9, 0, tzinfo=TZ), name="verjaardagen")
