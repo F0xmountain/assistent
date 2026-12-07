@@ -364,7 +364,8 @@ HELP_TEXT = (
     "Op tijd weg: afspraken met locatie in je agenda, je krijgt 20 min van tevoren een seintje\n"
     "Plaatjes: 'maak een plaatje van ...', of foto met 'maak hier een schilderij van'\n"
     "Verjaardagen: 'verjaardag mama 12 maart', 'verjaardagen'\n"
-    "/backup: back-up nu naar Telegram (gebeurt ook elke nacht)\n\n"
+    "/backup: back-up nu naar Telegram (gebeurt ook elke nacht)\n"
+    "/instellingen: alles bekijken; aanpassen met bijv. 'thuisstation Amsterdam Zuid', 'briefje om 7:30'\n\n"
     "Huisrooster: 'rooster', 'rooster taken: keuken, badkamer', 'rooster mensen: Bas, Jan', "
     "'rooster om de week', 'rooster start volgende week', 'rooster schuif', 'keuken gedaan'. In WhatsApp-groep: '@bot huisgroep aan' laat huisgenoten meedoen."
 )
@@ -386,6 +387,7 @@ BOT_COMMANDS = [
     ("kluis", "Documentenkluis"),
     ("trein", "Treintijden, bijv. /trein naar Utrecht"),
     ("backup", "Back-up nu"),
+    ("instellingen", "Instellingen bekijken en aanpassen"),
     ("lijst", "Toon herinneringen"),
     ("verwijder", "Verwijder herinnering, bijv. /verwijder 2"),
     ("herinner", "Herinnering, bijv. /herinner 10m thee"),
@@ -432,7 +434,17 @@ def feed_list(value: str, default: list[str]) -> list[str]:
     return [u.strip() for u in (value or "").split(",") if u.strip()] or default
 
 
+def load_settings() -> dict:
+    """Instellingen die je via de chat aanpaste (data/instellingen.json); die gaan voor de config."""
+    try:
+        data = json.loads((DATA_DIR / "instellingen.json").read_text())
+        return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 CONFIG = load_config(CONFIG_PATH)
+CONFIG.update(load_settings())
 TELEGRAM_TOKEN = CONFIG["TELEGRAM_TOKEN"]
 GEMINI_API_KEY = CONFIG["GEMINI_API_KEY"]
 GEMINI_MODEL = CONFIG.get("GEMINI_MODEL") or "gemini-3.6-flash"
@@ -3868,6 +3880,7 @@ CAN_DO_TEXT = (
     "🌤️ *Weer*: 'gaat het regenen?' of weer.\n"
     "🎂 *Verjaardagen*: 'verjaardag mama 12 maart'.\n"
     "🏠 *Huis*: rooster, 'keuken gedaan', huislijst. In de groep: '@bot poll: wie eet er mee?'.\n"
+    "⚙️ *Instellingen*: 'instellingen', of bijv. 'briefje om 7:30', 'thuisstation Amsterdam Zuid'.\n"
     "🔗 *Links en foto's*: stuur ze, ik vat samen of beantwoord je vraag erover.\n\n"
     "Alle commando's: help"
 )
@@ -4122,6 +4135,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
     roster_answer = roster_command(text, OWNER_NAME or "eigenaar", owner=True)
     if not roster_answer and re.search(r"\bhuislijst\b", text, re.IGNORECASE):
         roster_answer = house_list_command(re.sub(r"(?i)huislijst", "lijst", text), OWNER_NAME or "eigenaar")
+    if not roster_answer:
+        roster_answer = await settings_command(text)
     if not roster_answer:
         roster_answer = birthday_command(text)
     if not roster_answer and re.match(r"^\s*(geheugen|wat weet je (al )?over mij)\s*\??\s*$", text, re.IGNORECASE):
@@ -5262,6 +5277,117 @@ async def ahead_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         pass
 
 
+# ---------- Instellingen via de chat ----------
+# "instellingen" toont alles. Aanpassen: "thuisstation Amsterdam Zuid", "briefje om 7:30",
+# "zoeken uit", "plaatjes per dag 10", "meldingen beide". Opgeslagen in data/instellingen.json
+# (gaat voor het config-bestand). Daarna herstart de bot zichzelf (duurt ~15 seconden).
+# Geheime sleutels kunnen hier bewust niet.
+
+def _bool(v):
+    v = v.strip().lower()
+    return {"aan": "aan", "ja": "aan", "on": "aan", "uit": "uit", "nee": "uit", "off": "uit"}.get(v)
+
+
+def _clock(v):
+    v = v.strip().lower().replace(".", ":").removesuffix(" uur")
+    if v in ("uit", "nee", "off"):
+        return "uit"
+    if re.fullmatch(r"\d{1,2}", v):
+        v += ":00"
+    return f"{int(v.split(':')[0]):02d}:{v.split(':')[1]}" if parse_clock(v) else None
+
+
+def _number(lo, hi):
+    def check(v):
+        return str(int(v)) if v.strip().isdigit() and lo <= int(v) <= hi else None
+    return check
+
+
+def _text(v):
+    v = v.strip().strip(".!\"'")
+    return v[:40] if 2 <= len(v) <= 40 else None
+
+
+def _notify_mode(v):
+    v = v.strip().lower()
+    return v if v in ("whatsapp", "telegram", "beide") else None
+
+
+# sleutel in de chat -> (config-naam, controle, uitleg, standaard)
+SETTINGS = {
+    "thuisstation": ("THUISSTATION", _text, "je station voor trein en 'op tijd weg'", "Amsterdam Centraal"),
+    "naar station": ("NAAR_STATION", _number(0, 90), "minuten van huis naar je station", "15"),
+    "woonplaats": ("WOONPLAATS", _text, "waar je woont (voor reistijden)", "Amsterdam"),
+    "briefje": ("BRIEF_TIME", _clock, "ochtendbriefje op werkdagen (of uit)", "07:00"),
+    "weekendbriefje": ("BRIEF_TIME_WEEKEND", _clock, "briefje in het weekend (of uit)", "09:00"),
+    "weekoverzicht": ("WEEKLY_TIME", _clock, "weekoverzicht op zondag (of uit)", "19:00"),
+    "gesproken briefje": ("SPOKEN_BRIEF", _bool, "briefje ook als spraakbericht", "aan"),
+    "zoeken": ("ZOEKEN", _bool, "Google-zoeken bij vragen", "aan"),
+    "nieuwsalarm": ("BREAKING", _bool, "meteen melden bij groot nieuws", "aan"),
+    "op tijd weg": ("VOORUIT", _bool, "seintje wanneer je weg moet naar een afspraak", "aan"),
+    "plaatjes per dag": ("BEELD_MAX_DAG", _number(0, 100), "max plaatjes per dag (0 = uit)", "25"),
+    "meldingen": ("WHATSAPP_MELDINGEN", _notify_mode, "meldingen via whatsapp, telegram of beide", "whatsapp"),
+    "naam": ("NAAM", _text, "jouw naam (voor het rooster)", ""),
+}
+SETTINGS_FILE = DATA_DIR / "instellingen.json"
+SETTING_RE = re.compile(
+    r"^\s*(?:instelling\s+|zet\s+(?:de\s+|het\s+|mijn\s+)?)?(?P<key>" + "|".join(
+        sorted((re.escape(k) for k in SETTINGS), key=len, reverse=True))
+    + r")\s*(?::|=|\s+op\s+|\s+om\s+|\s+naar\s+|\s+)\s*(?P<val>.+?)\s*[.!]?\s*$", re.IGNORECASE)
+
+
+def settings_text() -> str:
+    lines = ["⚙️ Instellingen (aanpassen: bijvoorbeeld 'thuisstation Amsterdam Zuid' of 'briefje om 7:30'):"]
+    for key, (name, _, uitleg, default) in SETTINGS.items():
+        lines.append(f"• {key}: {CONFIG.get(name) or default or '-'} ({uitleg})")
+    lines.append("\nNa een wijziging herstart ik even (15 seconden).")
+    return "\n".join(lines)
+
+
+async def settings_command(text: str) -> str | None:
+    """Antwoord op 'instellingen' of een wijziging, of None als het daar niet over gaat."""
+    if re.fullmatch(r"\s*(instellingen|settings|config)\s*\??\s*", text, re.IGNORECASE):
+        return settings_text()
+    m = SETTING_RE.match(text)
+    if not m:
+        return None
+    key = m.group("key").lower()
+    name, check, _, _ = SETTINGS[key]
+    if key in ("naam", "woonplaats") and not re.match(r"^\s*(instelling|zet)\b", text, re.IGNORECASE):
+        return None   # "naam van dat restaurant?" is geen instelling
+    value = check(m.group("val"))
+    if value is None:
+        if check is _bool or key == "briefje":
+            return None   # bijvoorbeeld "zoeken naar een restaurant": gewone vraag
+        return f"Dat snap ik niet voor '{key}'. Stuur 'instellingen' voor voorbeelden."
+    if name == "THUISSTATION" and NS_API_KEY:
+        try:
+            value = (await ns_station(value))[1]
+        except Exception:
+            return f"Station '{value}' ken ik niet."
+    saved = load_settings()
+    saved[name] = value
+    tmp = SETTINGS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(saved, indent=2, ensure_ascii=False))
+    tmp.replace(SETTINGS_FILE)
+    CONFIG[name] = value
+    asyncio.get_running_loop().call_later(3, restart_bot)
+    return f"✅ {key}: {value}. Ik herstart even, over 15 seconden werkt het."
+
+
+def restart_bot() -> None:
+    log.info("Herstart na wijziging van een instelling.")
+    logging.shutdown()
+    os._exit(0)   # systemd start de bot opnieuw (Restart=always)
+
+
+async def cmd_instellingen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await guard(update):
+        return
+    text = " ".join(context.args or []) or "instellingen"
+    await update.effective_message.reply_text(await settings_command(text) or settings_text())
+
+
 # ---------- Opstarten ----------
 
 async def on_startup(app: Application) -> None:
@@ -5400,6 +5526,7 @@ def main() -> None:
     app.add_handler(CommandHandler("geheugen", cmd_geheugen, filters=private))
     app.add_handler(CommandHandler("kluis", cmd_kluis, filters=private))
     app.add_handler(CommandHandler("trein", cmd_trein, filters=private))
+    app.add_handler(CommandHandler("instellingen", cmd_instellingen, filters=private))
     app.add_handler(MessageHandler(private & audio, on_voice))
     app.add_handler(MessageHandler(private & images, on_photo))
     app.add_handler(MessageHandler(private & filters.Document.PDF, on_document))
