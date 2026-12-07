@@ -197,8 +197,11 @@ function startPushServer() {
     try {
       const body = JSON.parse(raw || "{}");
       // Standaard naar jou; de bot mag ook naar een groep sturen (groepsherinneringen).
-      const jid = typeof body.naar === "string" && body.naar.endsWith("@g.us") ? body.naar : `${ALLOWED[0]}@s.whatsapp.net`;
-      if (jid.endsWith("@g.us")) {
+      // Een persoon mag alleen als die toegang heeft (rang A, B of C), nooit iemand op zwart of een onbekende.
+      const person = typeof body.naar === "string" && body.naar.endsWith("@s.whatsapp.net")
+        && (() => { const r = rankOf([digits(body.naar.split("@")[0])]); return r && r !== "ZWART"; })();
+      const jid = typeof body.naar === "string" && (body.naar.endsWith("@g.us") || person) ? body.naar : `${ALLOWED[0]}@s.whatsapp.net`;
+      if (jid !== `${ALLOWED[0]}@s.whatsapp.net`) {
         // Naar een groep: meteen "ok" zeggen en op de achtergrond sturen (nachtrust kan wachten).
         done(200, "ingepland");
         current.sendMessage(jid, { text: toWhatsApp(body.tekst || "") })
@@ -709,10 +712,137 @@ function ownerAccessCommand(m) {
 
 async function findGroup(sock, name) {
   const groups = Object.values(await sock.groupFetchAllParticipating());
-  const want = name.trim().toLowerCase();
+  const want = name.trim().toLowerCase().replace(/^de\s+/, "");
+  if (/^(huisgroep|huis)$/.test(want) && houseGroups.size) {
+    const house = groups.filter((g) => houseGroups.has(g.id));
+    if (house.length) return house;
+  }
   const exact = groups.filter((g) => (g.subject || "").toLowerCase() === want);
   const partial = groups.filter((g) => (g.subject || "").toLowerCase().includes(want));
   return exact.length ? exact : partial;
+}
+
+// ---------- Plannen: bericht inplannen, iemand herinneren, rondvraag ----------
+// "stuur morgen om 9 naar de huisgroep: vergeet de huur niet"   (ook naar iemand met toegang)
+// "herinner Jan vrijdag om 18:00 aan de vuilnis"                 (Jan moet toegang hebben)
+// "vraag in de huisgroep wie zaterdag kan"  of  "vraag in Lange Leidse tot 20:00: wie eet er mee?"
+//   -> de bot stelt de vraag, verzamelt de antwoorden (standaard 3 uur) en stuurt jou een overzicht.
+// "stop rondvraag" -> nu afronden.
+
+function findPerson(name) {
+  const want = String(name).trim().toLowerCase();
+  if (/^[+\d][\d\s-]{7,}$/.test(want)) {
+    const id = normalizeNumber(want);
+    return access[id] && access[id].rang !== "ZWART" ? [{ id, naam: access[id].naam || `+${id}` }] : [];
+  }
+  return Object.entries(access)
+    .filter(([, a]) => a.rang !== "ZWART" && a.naam && a.naam.toLowerCase().split(/\s+/).concat(a.naam.toLowerCase()).includes(want))
+    .map(([id, a]) => ({ id, naam: a.naam }));
+}
+
+async function findTarget(sock, name) {
+  const people = findPerson(name);
+  if (people.length) return people.map((p) => ({ id: `${p.id}@s.whatsapp.net`, subject: p.naam, persoon: true }));
+  return findGroup(sock, name);
+}
+
+const ROUND_FILE = "/opt/assistent/data/whatsapp-rondvraag.json";
+let rounds = [];
+try { rounds = JSON.parse(fs.readFileSync(ROUND_FILE, "utf8")); } catch {}
+function saveRounds() {
+  try { fs.writeFileSync(ROUND_FILE, JSON.stringify(rounds)); } catch (e) { say(`Rondvraag opslaan mislukt: ${e.message}`); }
+}
+
+function roundCollect(m, jid, numbers) {
+  const r = rounds.find((x) => x.jid === jid);
+  if (!r || m.key.fromMe) return;
+  const tekst = stripMentions(messageText(m));
+  if (!tekst || r.antwoorden.length >= 150) return;
+  r.antwoorden.push({ naam: m.pushName || numbers[0] || "iemand", tekst: tekst.slice(0, 300) });
+  saveRounds();
+}
+
+async function roundFinish(r) {
+  rounds = rounds.filter((x) => x !== r);
+  saveRounds();
+  let text;
+  try {
+    text = await callBot("/api/rondvraag", { vraag: r.vraag, groep: r.naam, antwoorden: r.antwoorden });
+  } catch (e) {
+    text = `📣 Rondvraag in ${r.naam} klaar, maar samenvatten lukte niet (${e.message}). ` +
+      r.antwoorden.map((a) => `${a.naam}: ${a.tekst}`).join(" | ").slice(0, 1500);
+  }
+  if (current && connected) await current.sendMessage(`${ALLOWED[0]}@s.whatsapp.net`, { text: toWhatsApp(text) });
+}
+
+setInterval(() => {
+  for (const r of rounds.filter((x) => x.tot <= Date.now())) {
+    roundFinish(r).catch((e) => say(`Rondvraag afronden mislukt: ${e.message}`));
+  }
+}, 60_000);
+
+function untilTime(hhmm) {
+  if (!hhmm) return Date.now() + 3 * 3600_000;
+  const [h, mi] = hhmm.replace(".", ":").split(":").map(Number);
+  const now = new Date();
+  const local = new Date(now.toLocaleString("en-US", { timeZone: "Europe/Amsterdam" }));
+  const target = new Date(local);
+  target.setHours(h, mi || 0, 0, 0);
+  if (target <= local) target.setDate(target.getDate() + 1);
+  return Date.now() + (target - local);
+}
+
+async function ownerPlanCommand(sock, m) {
+  const text = messageText(m).trim();
+  if (/^stop\s+(?:de\s+)?rondvraag\s*[.!]?$/i.test(text)) {
+    if (!rounds.length) return "Er loopt geen rondvraag.";
+    const r = rounds[rounds.length - 1];
+    await roundFinish(r);
+    return `✅ Rondvraag in ${r.naam} afgerond.`;
+  }
+  const ask = text.match(/^vraag\s+(?:in|aan)\s+(?:de\s+groep\s+)?(.+?)(?:\s+tot\s+(\d{1,2}(?:[:.]\d{2})?))?\s*:\s*([\s\S]+)$/i)
+    || text.match(/^vraag\s+(?:in|aan)\s+(?:de\s+groep\s+)?(\S+(?:\s\S+)?)()\s+((?:wie|of|wat|wanneer|hoeveel|welke|waar)\b[\s\S]+?)(?:\s+en\s+(?:meld|laat|vertel|zeg|stuur)\b[\s\S]*)?$/i);
+  const plan = !ask && text.match(/^(?:stuur|zeg)\s+(.+?)\s+(?:naar|in|tegen)\s+(?:de\s+groep\s+)?([^:]+?)\s*:\s*([\s\S]+)$/i);
+  const remind = !ask && !plan && text.match(/^herinner\s+(?!me\b|mij\b|ons\b|de\s+groep\b)([^\s:]+)\s+([^:][\s\S]+)$/i);
+  if (!ask && !plan && !remind) return null;
+  let found;
+  try {
+    found = ask ? await findGroup(sock, ask[1]) : plan ? await findTarget(sock, plan[2]) : findPerson(remind[1])
+      .map((p) => ({ id: `${p.id}@s.whatsapp.net`, subject: p.naam, persoon: true }));
+  } catch (e) {
+    return `Kon de groepen niet ophalen (${e.message}).`;
+  }
+  if (!found.length) {
+    if (remind) return null;   // "herinner morgen ..." e.d.: gewoon naar de bot
+    return `Ik vind geen groep of persoon "${(ask || plan)[ask ? 1 : 2]}". Personen moeten toegang hebben (toegang 06... B).`;
+  }
+  if (found.length > 1) return `Meerdere passen: ${found.map((g) => g.subject).join(", ")}. Wees iets preciezer.`;
+  const target = found[0];
+  if (ask) {
+    if (rounds.some((r) => r.jid === target.id)) return `Er loopt al een rondvraag in ${target.subject}. Stop die eerst met: stop rondvraag`;
+    let vraag = ask[3].trim().replace(/[.!]+$/, "");
+    if (!vraag.endsWith("?")) vraag += "?";
+    vraag = vraag[0].toUpperCase() + vraag.slice(1);
+    const tot = untilTime(ask[2]);
+    rounds.push({ jid: target.id, naam: target.subject, vraag, tot, antwoorden: [] });
+    saveRounds();
+    const klok = new Date(tot).toLocaleTimeString("nl-NL", { timeZone: "Europe/Amsterdam", hour: "2-digit", minute: "2-digit" });
+    await sock.sendMessage(target.id, { text: `📣 Rondvraag: ${vraag}\n(Antwoord gewoon hier in de groep, tot ${klok}.)` });
+    return `📣 Gevraagd in ${target.subject}. Om ${klok} krijg je het overzicht (eerder: stop rondvraag).`;
+  }
+  try {
+    if (plan && /^(dit|dat|het|even|nu|meteen|direct)$/i.test(plan[1].trim())) {
+      await sock.sendMessage(target.id, { text: toWhatsApp(plan[3].trim()) });
+      return `✅ Gestuurd naar ${target.subject}.`;
+    }
+    if (plan) {
+      return await callBot("/api/groepherinnering", { jid: target.id, naam: target.subject,
+        tekst: `herinner me ${plan[1]} bericht`, bericht: plan[3].trim() });
+    }
+    return await callBot("/api/groepherinnering", { jid: target.id, naam: target.subject, tekst: `herinner me ${remind[2].trim()}` });
+  } catch (e) {
+    return `Dat lukte niet (${e.message}).`;
+  }
 }
 
 async function ownerGroupCommand(sock, m) {
@@ -1010,6 +1140,7 @@ async function handle(sock, m) {
 
   // Automatische antwoorden (jouw regels). Niet voor jouw eigen privéberichten (daar stel je ze in)
   // en niet voor geblokkeerde afzenders.
+  if (isGroup) roundCollect(m, jid, numbers);   // loopt er een rondvraag in deze groep, dan telt elk bericht mee
   if (!(allowed && !isGroup) && rankOf(numbers) !== "ZWART" && (await autoReply(sock, m, jid, numbers))) return;
 
   if (isGroup) {
@@ -1057,7 +1188,8 @@ async function handle(sock, m) {
 
   // Jouw eigen beheerberichten (toegang, contact delen, naar groep sturen) handelt de brug zelf af.
   if (!isGroup) {
-    const reply = ownerAutoCommand(m) || (await ownerGroupCommand(sock, m)) || ownerAccessCommand(m);
+    const reply = ownerAutoCommand(m) || (await ownerPlanCommand(sock, m)) || (await ownerGroupCommand(sock, m))
+      || ownerAccessCommand(m);
     if (reply) {
       await sock.sendMessage(jid, { text: reply });
       return;
