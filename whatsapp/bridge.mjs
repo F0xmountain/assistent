@@ -666,6 +666,55 @@ async function autoReply(sock, m, jid, numbers) {
   return false;
 }
 
+// ---------- Spelletjes: reageren op Wordle en Krillion ----------
+// In groepen reageert de bot met een emoji (een reactie, geen bericht) op uitschieters:
+//   Wordle 1/6 -> 🤯, 2/6 -> 🔥, X/6 (niet gehaald) -> 💩
+//   Krillion "better than 98% of today's players" -> 🔥, onder de 50% -> 💩
+// Krillion is meestal een screenshot: alleen schermafbeeldingen (lang en smal, geen camerafoto's)
+// gaan naar de bot, die met Gemini het percentage leest.
+
+const GAME_GOED = ["👀", "💪🏻", "🔥", "🤯", "🐐", "👑", "🚀", "🧠", "🏆", "😎", "🎯"];
+const GAME_SLECHT = ["🤡", "🚮", "💩", "🫠", "💀", "🙈", "🐌", "🗑️", "😬", "🤦", "📉"];
+let lastGameEmoji = "";
+function pickGameEmoji(lijst) {   // willekeurig, nooit twee keer achter elkaar dezelfde
+  let e;
+  do { e = lijst[Math.floor(Math.random() * lijst.length)]; } while (e === lastGameEmoji && lijst.length > 1);
+  return (lastGameEmoji = e);
+}
+
+function krillionEmoji(pct) {
+  if (!Number.isFinite(pct)) return null;
+  return pct > 97 ? pickGameEmoji(GAME_GOED) : pct < 50 ? pickGameEmoji(GAME_SLECHT) : null;
+}
+
+async function gameReaction(sock, m, jid) {
+  const c = m.message || {};
+  const text = messageText(m);
+  let emoji = null;
+  const w = text.match(/\bwordle\s+[\d.,]+\s+([1-6xX])\s*\/\s*6/i);
+  if (w) {
+    emoji = w[1] === "1" || w[1] === "2" ? pickGameEmoji(GAME_GOED) : /x/i.test(w[1]) ? pickGameEmoji(GAME_SLECHT) : null;
+  } else if (/better\s+than\s+\d{1,3}\s*%/i.test(text) || (/krillion/i.test(text) && /\d{1,3}\s*%/.test(text))) {
+    // tekst zoals "BETTER THAN 87% OF TODAY'S PLAYERS" (met of zonder krillion-link)
+    emoji = krillionEmoji(Number((text.match(/better\s+than\s+(\d{1,3})\s*%/i) || text.match(/(\d{1,3})\s*%/))[1]));
+  } else if (c.imageMessage) {
+    const img = c.imageMessage;
+    const h = Number(img.height || 0), wd = Number(img.width || 0);
+    if (!(wd && h / wd > 1.7) || Number(img.fileLength || 0) > MAX_MEDIA) return false;   // geen screenshot
+    const photo = await downloadPhoto(sock, { msg: m, media: img });
+    if (!photo) return false;
+    try {
+      const pct = Number(await callBot("/api/spelscore", photo));
+      emoji = krillionEmoji(pct);
+    } catch (e) {
+      say(`Spelscore lezen mislukt: ${e.message}`);
+    }
+  }
+  if (!emoji) return false;
+  await sock.sendMessage(jid, { react: { text: emoji, key: m.key } });
+  return true;
+}
+
 function ownerAccessCommand(m) {
   const c = m.message || {};
   const card = c.contactMessage || c.contactsArrayMessage?.contacts?.[0];
@@ -1176,6 +1225,9 @@ async function handle(sock, m) {
   // Automatische antwoorden (jouw regels). Niet voor jouw eigen privéberichten (daar stel je ze in)
   // en niet voor geblokkeerde afzenders.
   if (isGroup) roundCollect(m, jid, numbers);   // loopt er een rondvraag in deze groep, dan telt elk bericht mee
+  if (isGroup && !m.key.fromMe) {
+    gameReaction(sock, m, jid).catch((e) => say(`Spelreactie mislukt: ${e.message}`));   // op de achtergrond
+  }
   if (!(allowed && !isGroup) && rankOf(numbers) !== "ZWART" && (await autoReply(sock, m, jid, numbers))) return;
 
   if (isGroup) {
