@@ -673,8 +673,8 @@ async function autoReply(sock, m, jid, numbers) {
 // Krillion is meestal een screenshot: alleen schermafbeeldingen (lang en smal, geen camerafoto's)
 // gaan naar de bot, die met Gemini het percentage leest.
 
-const GAME_GOED = ["👀", "🐑", "💪🏻", "🔥", "🤯", "🐐", "👑", "🚀", "🧠", "🏆", "😎", "🎯"];
-const GAME_SLECHT = ["🤡", "🚮", "💩", "🥴", "🫠", "💀", "🙈", "🐌", "🗑️", "😬", "🤦", "📉"];
+const GAME_GOED = ["👀", "💪🏻", "🔥", "🤯", "🐐", "👑", "🚀", "🧠", "🏆", "😎", "🎯"];
+const GAME_SLECHT = ["🤡", "🚮", "💩", "🫠", "💀", "🙈", "🐌", "🗑️", "😬", "🤦", "📉"];
 let lastGameEmoji = "";
 function pickGameEmoji(lijst) {   // willekeurig, nooit twee keer achter elkaar dezelfde
   let e;
