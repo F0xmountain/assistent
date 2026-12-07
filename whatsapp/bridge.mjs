@@ -719,7 +719,11 @@ async function findGroup(sock, name) {
   }
   const exact = groups.filter((g) => (g.subject || "").toLowerCase() === want);
   const partial = groups.filter((g) => (g.subject || "").toLowerCase().includes(want));
-  return exact.length ? exact : partial;
+  if (exact.length || partial.length) return exact.length ? exact : partial;
+  // "lange leidse" vindt ook "LangeLeidseClosers": zonder spaties en tekens vergelijken
+  const squash = (t) => String(t || "").toLowerCase().normalize("NFKD").replace(/[^a-z0-9]/g, "");
+  const w = squash(want);
+  return w.length >= 3 ? groups.filter((g) => squash(g.subject).includes(w)) : [];
 }
 
 // ---------- Plannen: bericht inplannen, iemand herinneren, rondvraag ----------
@@ -848,6 +852,29 @@ async function ownerPlanCommand(sock, m) {
         tekst: `herinner me ${plan[1]} bericht`, bericht: plan[3].trim() });
     }
     return await callBot("/api/groepherinnering", { jid: target.id, naam: target.subject, tekst: `herinner me ${remind[2].trim()}` });
+  } catch (e) {
+    return `Dat lukte niet (${e.message}).`;
+  }
+}
+
+// Gewone zin met een groep erin: "kan je in de lange leidse groep elke maandag om 21:45 een melding
+// sturen: vergeet het afval niet". Wat na de dubbele punt staat, gaat precies zo naar de groep.
+async function ownerNaturalGroupCommand(sock, m) {
+  const text = messageText(m).trim();
+  if (!/(herinner|herinnering|melding|bericht|stuur|sturen|zeg|zeggen|appen|elke|iedere|om\s+\d)/i.test(text)) return null;
+  const g = text.match(/\b(?:in|naar|aan)\s+de\s+groep\s+([\p{L}\d][\p{L}\d'\-]{1,30})/iu)
+    || text.match(/\b(?:in|naar|aan)\s+(?:de\s+)?([\p{L}\d][\p{L}\d '\-]{1,40}?)[\s-]*groep\b/iu);
+  if (!g) return null;
+  let found;
+  try { found = await findGroup(sock, g[1]); } catch { return null; }
+  if (!found.length) return `Ik vind geen groep "${g[1]}". Zit de bot erin?`;
+  if (found.length > 1) return `Meerdere groepen passen: ${found.map((x) => x.subject).join(", ")}. Wees iets preciezer.`;
+  const colon = text.search(/:(?!\d)/);
+  const bericht = colon >= 0 ? text.slice(colon + 1).trim() : "";
+  const when = (colon >= 0 ? text.slice(0, colon) : text).replace(g[0], " ").replace(/\s+/g, " ").trim();
+  try {
+    return await callBot("/api/groepherinnering", { jid: found[0].id, naam: found[0].subject,
+      tekst: `herinner me ${when} ${bericht ? "bericht" : ""}`.trim(), ...(bericht ? { bericht } : {}) });
   } catch (e) {
     return `Dat lukte niet (${e.message}).`;
   }
@@ -1197,7 +1224,7 @@ async function handle(sock, m) {
   // Jouw eigen beheerberichten (toegang, contact delen, naar groep sturen) handelt de brug zelf af.
   if (!isGroup) {
     const reply = ownerAutoCommand(m) || (await ownerPlanCommand(sock, m)) || (await ownerGroupCommand(sock, m))
-      || ownerAccessCommand(m);
+      || (await ownerNaturalGroupCommand(sock, m)) || ownerAccessCommand(m);
     if (reply) {
       await sock.sendMessage(jid, { text: reply });
       return;
