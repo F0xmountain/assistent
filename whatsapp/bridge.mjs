@@ -167,7 +167,8 @@ async function askBot(body) {
   });
   if (!res.ok) throw new Error(`bot gaf ${res.status}`);
   const data = await res.json();
-  return { texts: data.antwoorden || [], voices: data.spraak || [], docs: data.documenten || [] };
+  return { texts: data.antwoorden || [], voices: data.spraak || [], docs: data.documenten || [],
+    fotos: data.fotos || [] };
 }
 
 async function sendVoice(jid, b64, quoted) {
@@ -375,6 +376,36 @@ function contextInfo(m) {
     c.documentMessage?.contextInfo ||
     {}
   );
+}
+
+// Foto in het bericht zelf, of in het bericht waar iemand op reageert ("@bot maak hier een schilderij van").
+// Geeft een bericht terug dat downloadMediaMessage kan ophalen, of null.
+function photoMessage(m) {
+  const c = m.message || {};
+  const doc = c.documentMessage || c.documentWithCaptionMessage?.message?.documentMessage;
+  if (c.imageMessage || doc?.mimetype?.startsWith("image/")) return { msg: m, media: c.imageMessage || doc };
+  const q = contextInfo(m).quotedMessage;
+  const qi = q?.imageMessage || q?.viewOnceMessageV2?.message?.imageMessage;
+  if (qi) return { msg: { key: { ...m.key, id: contextInfo(m).stanzaId }, message: { imageMessage: qi } }, media: qi };
+  return null;
+}
+
+async function downloadPhoto(sock, found) {
+  if (!found || Number(found.media.fileLength || 0) > MAX_MEDIA) return null;
+  try {
+    const data = await downloadMediaMessage(found.msg, "buffer", {}, { logger: log, reuploadRequest: sock.updateMediaMessage });
+    return { data: data.toString("base64"), mime: found.media.mimetype || "image/jpeg" };
+  } catch (e) {
+    say(`Foto ophalen mislukt: ${e.message}`);
+    return null;
+  }
+}
+
+async function sendPhotos(sock, jid, fotos, quoted) {
+  for (const [i, f] of (fotos || []).entries()) {
+    await sock.sendMessage(jid, { image: Buffer.from(f.data, "base64"), caption: toWhatsApp(f.tekst || "") },
+      i === 0 && quoted ? { quoted } : undefined);
+  }
 }
 
 function jidId(j) {
@@ -860,21 +891,26 @@ async function handleGuest(sock, m, jid, id, max, owner = false) {
     return;
   }
   await sock.sendPresenceUpdate("composing", jid);
-  let answers;
+  const photo = await downloadPhoto(sock, photoMessage(m));
+  let answers, fotos = [];
   try {
     const res = await fetch(`http://127.0.0.1:${PORT}/api/gast`, {
       method: "POST",
       headers: { "content-type": "application/json", "X-Assistent-Bridge": TOKEN },
       body: JSON.stringify({ tekst: text, naam: m.pushName || "huisgenoot", eigenaar: owner,
-        groep: jid.endsWith("@g.us") ? jid : "", groepnaam: await groupName(sock, jid, text) }),
+        groep: jid.endsWith("@g.us") ? jid : "", groepnaam: await groupName(sock, jid, text),
+        ...(photo || {}) }),
       signal: AbortSignal.timeout(180_000),
     });
     if (!res.ok) throw new Error(`bot gaf ${res.status}`);
-    answers = (await res.json()).antwoorden || [];
+    const out = await res.json();
+    answers = out.antwoorden || [];
+    fotos = out.fotos || [];
   } catch (e) {
     answers = [`Er ging iets mis (${e.message}).`];
   }
   await sock.sendPresenceUpdate("paused", jid);
+  await sendPhotos(sock, jid, fotos, m);
   for (const [i, a] of answers.entries()) {
     await sock.sendMessage(jid, { text: toWhatsApp(a) }, i === 0 ? { quoted: m } : undefined);
   }
@@ -944,7 +980,8 @@ async function handle(sock, m) {
   const c = m.message;
   const text = isGroup ? stripMentions(messageText(m)) : messageText(m);
   const docMsg = c.documentMessage || c.documentWithCaptionMessage?.message?.documentMessage;
-  const image = c.imageMessage || (docMsg?.mimetype?.startsWith("image/") ? docMsg : null);
+  const quotedPhoto = !c.imageMessage && text ? photoMessage(m) : null;
+  const image = c.imageMessage || (docMsg?.mimetype?.startsWith("image/") ? docMsg : null) || quotedPhoto?.media || null;
   const pdf = !isGroup && docMsg?.mimetype === "application/pdf" ? docMsg : null;
   const audio = c.audioMessage;
   await sock.readMessages([m.key]);
@@ -958,7 +995,8 @@ async function handle(sock, m) {
     }
     let data;
     try {
-      data = await downloadMediaMessage(m, "buffer", {}, { logger: log, reuploadRequest: sock.updateMediaMessage });
+      data = await downloadMediaMessage(quotedPhoto && image === quotedPhoto.media ? quotedPhoto.msg : m, "buffer", {},
+        { logger: log, reuploadRequest: sock.updateMediaMessage });
     } catch (e) {
       await sock.sendMessage(jid, { text: `Kon het bestand niet ophalen (${e.message}).` }, { quoted: m });
       return;
@@ -981,10 +1019,11 @@ async function handle(sock, m) {
   try {
     out = await askBot(body);
   } catch (e) {
-    out = { texts: [`Er ging iets mis met de assistent (${e.message}). Telegram werkt mogelijk wel.`], voices: [], docs: [] };
+    out = { texts: [`Er ging iets mis met de assistent (${e.message}). Telegram werkt mogelijk wel.`], voices: [], docs: [], fotos: [] };
   }
   await sock.sendPresenceUpdate("paused", jid);
-  const texts = out.texts.length || out.voices.length || out.docs.length ? out.texts : ["(geen antwoord)"];
+  await sendPhotos(sock, jid, out.fotos, isGroup ? m : null);
+  const texts = out.texts.length || out.voices.length || out.docs.length || out.fotos.length ? out.texts : ["(geen antwoord)"];
   for (const [i, r] of texts.entries()) {
     // In een groep het eerste antwoord als reactie op jouw bericht, zodat duidelijk is waar het bij hoort.
     await sock.sendMessage(jid, { text: toWhatsApp(r) }, isGroup && i === 0 ? { quoted: m } : undefined);
