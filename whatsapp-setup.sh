@@ -91,11 +91,8 @@ fi
 
 echo
 echo "=============================================="
-echo " Klaar. Binnen een minuut krijg je in Telegram"
-echo " een QR-code. Scan die met de telefoon met het"
-echo " prepaid-nummer:"
-echo "   WhatsApp > Instellingen > Gekoppelde apparaten"
-echo "   > Apparaat koppelen"
+echo " Klaar. WhatsApp was al gekoppeld en blijft gekoppeld."
+echo " De nieuwe brug draait. Stuur de bot maar een appje."
 echo
 echo " Logboek bekijken: journalctl -u assistent-whatsapp -f"
 echo "=============================================="
