@@ -673,11 +673,18 @@ async function autoReply(sock, m, jid, numbers) {
 // Krillion is meestal een screenshot: alleen schermafbeeldingen (lang en smal, geen camerafoto's)
 // gaan naar de bot, die met Gemini het percentage leest.
 
-const GAME_EMOJI = { wordle1: "🤯", wordle2: "🔥", wordleX: "💩", krillionTop: "🔥", krillionLaag: "💩" };
+const GAME_GOED = ["👀", "🐑", "💪🏻", "🔥", "🤯", "🐐", "👑", "🚀", "🧠", "🏆", "😎", "🎯"];
+const GAME_SLECHT = ["🤡", "🚮", "💩", "🥴", "🫠", "💀", "🙈", "🐌", "🗑️", "😬", "🤦", "📉"];
+let lastGameEmoji = "";
+function pickGameEmoji(lijst) {   // willekeurig, nooit twee keer achter elkaar dezelfde
+  let e;
+  do { e = lijst[Math.floor(Math.random() * lijst.length)]; } while (e === lastGameEmoji && lijst.length > 1);
+  return (lastGameEmoji = e);
+}
 
 function krillionEmoji(pct) {
   if (!Number.isFinite(pct)) return null;
-  return pct > 97 ? GAME_EMOJI.krillionTop : pct < 50 ? GAME_EMOJI.krillionLaag : null;
+  return pct > 97 ? pickGameEmoji(GAME_GOED) : pct < 50 ? pickGameEmoji(GAME_SLECHT) : null;
 }
 
 async function gameReaction(sock, m, jid) {
@@ -686,7 +693,7 @@ async function gameReaction(sock, m, jid) {
   let emoji = null;
   const w = text.match(/\bwordle\s+[\d.,]+\s+([1-6xX])\s*\/\s*6/i);
   if (w) {
-    emoji = w[1] === "1" ? GAME_EMOJI.wordle1 : w[1] === "2" ? GAME_EMOJI.wordle2 : /x/i.test(w[1]) ? GAME_EMOJI.wordleX : null;
+    emoji = w[1] === "1" || w[1] === "2" ? pickGameEmoji(GAME_GOED) : /x/i.test(w[1]) ? pickGameEmoji(GAME_SLECHT) : null;
   } else if (/better\s+than\s+\d{1,3}\s*%/i.test(text) || (/krillion/i.test(text) && /\d{1,3}\s*%/.test(text))) {
     // tekst zoals "BETTER THAN 87% OF TODAY'S PLAYERS" (met of zonder krillion-link)
     emoji = krillionEmoji(Number((text.match(/better\s+than\s+(\d{1,3})\s*%/i) || text.match(/(\d{1,3})\s*%/))[1]));
