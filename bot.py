@@ -2983,6 +2983,7 @@ class WebMsg:
         self.voices: list[bytes] = []
         self.documents: list[dict] = []
         self.images: list[dict] = []
+        self.rewrite = ""   # opdracht voor de WhatsApp-brug (van de slimme verdeler)
         self.text = self.caption = ""
         self.photo = self.document = self.voice = self.audio = None
 
@@ -3175,7 +3176,7 @@ async def api_whatsapp(request):
         msg.replies.append(f"Er ging iets mis ({short_reason(exc)}).")
     return jres({"antwoorden": msg.replies,
                  "spraak": [base64.b64encode(v).decode() for v in msg.voices],
-                 "documenten": msg.documents, "fotos": msg.images})
+                 "documenten": msg.documents, "fotos": msg.images, "opnieuw": msg.rewrite})
 
 
 GUEST_PROMPT = (
@@ -4169,7 +4170,7 @@ def house_list_command(text: str, who: str):
     return None
 
 
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, routed: bool = False) -> None:
     msg = update.effective_message
     if len(text) < 60 and CAN_DO_QUESTION.search(text):
         # *vet* werkt in WhatsApp; in Telegram (zonder opmaak) halen we de sterretjes weg
@@ -4198,7 +4199,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
     if wants_image(text, False):
         await reply_image(msg, text)
         return
-    train = await train_command(text) or await train_natural(msg.chat_id, text)
+    train = await train_command(text)
     if train:
         await msg.reply_text(train)
         remember(msg.chat_id, text, train)
@@ -4210,6 +4211,25 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
         question = (text[:url_match.start()] + text[url_match.end():]).strip()
         await summarize_link(msg, url, question)
         return
+
+    if not routed:
+        kind, order = await route_message(msg.chat_id, text)
+        if kind in ROUTER_BRIDGE:
+            if isinstance(msg, WebMsg):
+                msg.rewrite = order   # de WhatsApp-brug voert dit uit (groepen en personen)
+            else:
+                await msg.reply_text(f"Dat regel ik via WhatsApp. Stuur de bot daar: {order}")
+            remember(msg.chat_id, text, f"(opdracht: {order})")
+            return
+        if kind != "vraag":
+            await handle_text(update, context, order, routed=True)
+            remember(msg.chat_id, text, f"(opdracht: {order})")
+            return
+        train = await train_natural(msg.chat_id, text)   # vervolgvraag zoals "komende tijden"
+        if train:
+            await msg.reply_text(train)
+            remember(msg.chat_id, text, train)
+            return
 
     note = NOTE_RE.match(text)
     if note and not REMINDER_HINT.search(text):
@@ -4870,7 +4890,7 @@ NS_API_KEY = (CONFIG.get("NS_API_KEY") or "").strip()
 HOME_STATION = (CONFIG.get("THUISSTATION") or "Amsterdam Centraal").strip()
 NS_BASE = "https://gateway.apiportal.ns.nl"
 TRAIN_RE = re.compile(
-    r"^\s*/?trein\s+(?:van\s+(?P<van>[^,?!]{2,40}?)\s+)?(?:naar\s+)?(?P<naar>[^,?!]{2,40}?)"
+    r"^\s*/?trein\s+(?:van\s+(?P<van>[^,?!]{2,40}?)\s+naar\s+|naar\s+)?(?P<naar>[^,?!]{2,40}?)"
     r"(?:\s+(?P<soort>om|voor|na|aankomst)\s+(?P<tijd>\d{1,2}(?:[:.]\d{2})?))?\s*\??\s*$", re.IGNORECASE)
 DEPART_RE = re.compile(r"^\s*(?:/?vertrek(?:tijden)?|treinen)\s+(?:vanaf\s+|van\s+|uit\s+)?(?P<station>[^,?!\d]{2,40}?)\s*\??\s*$", re.IGNORECASE)
 _station_cache: dict[str, tuple[str, str]] = {}
@@ -4936,7 +4956,24 @@ async def train_trips(van: str, naar: str, soort: str = "", tijd: str = "") -> s
         soon = datetime.now(TZ) - timedelta(minutes=1)
         trips = [t for t in trips if (ns_time(t["legs"][0]["origin"].get("actualDateTime", "")
                                               or t["legs"][0]["origin"].get("plannedDateTime", "")) or soon) >= soon]
-    trips = trips[:3]
+    def times(t):
+        o, d = t["legs"][0]["origin"], t["legs"][-1]["destination"]
+        return (ns_time(o.get("actualDateTime", "")) or ns_time(o.get("plannedDateTime", "")),
+                ns_time(d.get("actualDateTime", "")) or ns_time(d.get("plannedDateTime", "")))
+
+    def cancelled(t):
+        return str(t.get("status") or "").upper() in ("CANCELLED", "NOT_POSSIBLE") or any(
+            leg.get("cancelled") for leg in t["legs"])
+    # Ritten die niet rijden en ritten die nergens beter zijn (later of gelijk weg, later aan) weglaten.
+    running = [t for t in trips if not cancelled(t)] or trips
+    good = []
+    for t in running:
+        dep, arr = times(t)
+        if dep and arr and any(u is not t and (times(u)[0] or dep) >= dep and (times(u)[1] or arr) < arr
+                               for u in running):
+            continue
+        good.append(t)
+    trips = (good or running)[:3]
     if not trips:
         return f"Geen reizen gevonden van {from_name} naar {to_name}."
     lines = [f"🚆 {from_name} → {to_name}"]
@@ -5081,8 +5118,8 @@ IMAGE_GEN_RE = re.compile(
     r"portret|kaart|uitnodiging)\b", re.IGNORECASE)
 IMAGE_NOUNS = r"(?:plaatje|afbeelding|foto|tekening|meme|poster|sticker|logo|cartoon|schilderij|illustratie|portret|uitnodiging)"
 IMAGE_VERBS = r"(?:maak|maken|teken|tekenen|genereer|genereren|geef|geven|creëer|creëren|ontwerp|ontwerpen|tover|toveren)"
-IMAGE_ASK_RE = re.compile(rf"\b{IMAGE_VERBS}\b.{{0,30}}\b{IMAGE_NOUNS}\s+(?:van|met|over|voor|waarop|waarin)\b"
-                          rf"|\b{IMAGE_NOUNS}\b.{{0,15}}\b{IMAGE_VERBS}\b", re.IGNORECASE)
+IMAGE_ASK_RE = re.compile(rf"\b{IMAGE_NOUNS}(?:\s+{IMAGE_VERBS})?\s+(?:van|met|over|waarop|waarin)\b", re.IGNORECASE)
+IMAGE_VERB_RE = re.compile(rf"\b{IMAGE_VERBS}\b", re.IGNORECASE)
 IMAGE_EDIT_RE = re.compile(r"^\s*(?:@\S+\s+)?(?:maak|bewerk|verander|tover|teken|zet|doe|geef|plak|voeg|verwijder|"
                            r"haal|vervang|kleur)\b", re.IGNORECASE)
 IMAGE_NOT_RE = re.compile(r"(samenvat|vertaal|uitleg|leg\s+uit|lees|tekst\s+uit|agenda|afspraak|\bbon\b|bonnetje|"
@@ -5097,7 +5134,8 @@ def wants_image(text: str, has_photo: bool) -> bool:
         return False
     if has_photo:
         return bool(IMAGE_EDIT_RE.match(text))
-    return bool(IMAGE_GEN_RE.match(text) or IMAGE_ASK_RE.search(text))
+    # "kan je een foto van een capybara in een helicopter geven?": beeld-woord + werkwoord ergens in de zin
+    return bool(IMAGE_GEN_RE.match(text) or (IMAGE_ASK_RE.search(text) and IMAGE_VERB_RE.search(text)))
 
 
 async def detect_image_model() -> str:
@@ -5432,6 +5470,65 @@ async def cmd_instellingen(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
     text = " ".join(context.args or []) or "instellingen"
     await update.effective_message.reply_text(await settings_command(text) or settings_text())
+
+
+# ---------- Slimme verdeler ----------
+# Vaste commando's herkent de bot zelf. Voor al het andere bepaalt Gemini eerst wat je wilt
+# en schrijft het om naar een vaste opdracht ("trein van A naar B", "stuur dit naar X: ...").
+# Daarna voert de bot (of de WhatsApp-brug, voor groepen en personen) die opdracht uit.
+
+ROUTER_PROMPT = (
+    "Je bent de verdeler van een persoonlijke assistent-bot. Bepaal wat de eigenaar wil met zijn "
+    "nieuwe bericht (gebruik het gesprek ervoor voor vervolgvragen; typfouten en afkortingen mogen) "
+    "en schrijf het om naar precies één vaste opdracht. Geef JSON: {{\"soort\": ..., \"opdracht\": ...}}.\n"
+    "Soorten en de vorm van de opdracht:\n"
+    "- trein: 'trein van <station> naar <station>' of met ' om HH:MM' / ' voor HH:MM' (aankomst); "
+    "vertrektijden van één station: 'vertrek <station>'. Schrijf stations voluit (ams zuid = Amsterdam Zuid, "
+    "U of utrecht = Utrecht Centraal). Geen vertrekstation genoemd: '{thuis}'.\n"
+    "- plaatje: 'maak een plaatje van <beschrijving>' (de gebruiker wil een afbeelding gemaakt zien).\n"
+    "- groepsbericht: bericht of terugkerende melding naar een WhatsApp-groep: "
+    "'stuur <wanneer, bijv. morgen om 9 / elke maandag en donderdag om 21:45, of dit> naar <groepsnaam>: <tekst>'. "
+    "Neem de tekst die in de groep moet komen letterlijk over.\n"
+    "- persoonsbericht: 'stuur <wanneer of dit> naar <naam>: <tekst>'.\n"
+    "- persoonherinnering: iemand ANDERS herinneren: 'herinner <naam> <wanneer> aan <wat>'.\n"
+    "- rondvraag: iets vragen aan een groep en de antwoorden terugkrijgen: "
+    "'vraag in <groep>: <vraag>' of 'vraag in <groep> tot HH:MM: <vraag>'.\n"
+    "- peiling: 'poll in <groep>: <vraag>? <optie>, <optie>'.\n"
+    "- autoantwoord: 'als <naam of iedereen> stuurt \"<tekst>\" antwoord \"<antwoord>\"'.\n"
+    "- herinnering: herinnering voor de eigenaar zelf: 'herinner me <wanneer> <wat>'.\n"
+    "- agenda: afspraak in zijn agenda zetten: 'zet <wanneer> <wat> in mijn agenda'.\n"
+    "- lijst: 'zet <dingen> op de boodschappenlijst' of 'zet <taak> op de takenlijst'.\n"
+    "- notitie: 'onthoud dat <feit>'. Over de eigenaar zelf: 'onthoud over mij: <feit>'.\n"
+    "- verjaardag: 'verjaardag <naam> <dag> <maand>'.\n"
+    "- instelling: één van: {instellingen}. Vorm: '<instelling> <waarde>'.\n"
+    "- vraag: al het andere (gewone vraag, nieuws, uitleg, gesprek). Opdracht: \"\".\n"
+    "Twijfel je, kies 'vraag'. Verzin geen namen, tijden of teksten die er niet staan."
+)
+ROUTER_BRIDGE = {"groepsbericht", "persoonsbericht", "persoonherinnering", "rondvraag", "peiling", "autoantwoord"}
+ROUTER_SKIP = re.compile(r"^\s*(\S+\s*){1,2}\??\s*$")   # één of twee woorden: geen opdracht
+
+
+async def route_message(chat_id: int, text: str) -> tuple[str, str]:
+    """(soort, opdracht). Bij twijfel of fout: ('vraag', '')."""
+    if len(text) > 600 or ROUTER_SKIP.match(text):
+        return "vraag", ""
+    hist = [c for c in history[chat_id] if c.parts][-4:]
+    before = "\n".join(f"{'Eigenaar' if c.role == 'user' else 'Assistent'}: {(c.parts[0].text or '')[:200]}"
+                       for c in hist)
+    prompt = ROUTER_PROMPT.format(thuis=HOME_STATION, instellingen=", ".join(SETTINGS))
+    try:
+        response = await generate(f"Gesprek ervoor:\n{before or '(geen)'}\n\nNieuw bericht: {text}\n"
+                                  f"Nu: {fmt(datetime.now(TZ))}.", prompt, json_output=True)
+        data = json.loads(response.text or "{}")
+    except Exception as exc:
+        log.warning("Verdeler mislukt: %s", short_reason(exc))
+        return "vraag", ""
+    kind = str(data.get("soort") or "vraag").strip().lower()
+    order = str(data.get("opdracht") or "").strip()[:1200]
+    if kind == "vraag" or not order:
+        return "vraag", ""
+    log.info("Verdeler: %s -> %s", kind, order[:120])
+    return kind, order
 
 
 # ---------- Opstarten ----------
