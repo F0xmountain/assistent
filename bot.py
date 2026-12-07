@@ -3055,7 +3055,7 @@ if web is not None:
         # De WhatsApp-brug draait op deze laptop en mag alleen de chat gebruiken.
         bridge = request.headers.get("X-Assistent-Bridge", "")
         if bridge:
-            if (BRIDGE_TOKEN and request.path in ("/api/chat", "/api/whatsapp", "/api/gast", "/api/groepherinnering", "/api/groepherinneringen", "/api/roostergroep", "/api/rondvraag")
+            if (BRIDGE_TOKEN and request.path in ("/api/chat", "/api/whatsapp", "/api/gast", "/api/groepherinnering", "/api/groepherinneringen", "/api/roostergroep", "/api/rondvraag", "/api/spelscore")
                     and hmac.compare_digest(bridge.encode(), BRIDGE_TOKEN.encode())):
                 return await handler(request)
             log.warning("App: WhatsApp-brug geweigerd (verkeerde sleutel)")
@@ -3295,6 +3295,26 @@ ROUND_PROMPT = (
 )
 
 
+async def api_spelscore(request):
+    """Screenshot uit een groep: is het een Krillion-uitslag? Dan het percentage ('better than NN%')."""
+    body = await request.json()
+    try:
+        data = base64.b64decode(body.get("data") or "")
+        content = types.Content(role="user", parts=[
+            types.Part.from_bytes(data=data, mime_type=str(body.get("mime") or "image/jpeg")),
+            types.Part(text="Is dit een uitslag van het spel Krillion (krillion.io)? Geef JSON: "
+                            "{\"krillion\": true/false, \"procent\": het getal uit 'BETTER THAN NN% OF TODAY'S PLAYERS' of null}."),
+        ])
+        response = await generate([content], "Je leest screenshots. Antwoord alleen met JSON.", json_output=True)
+        info = json.loads(response.text or "{}")
+        pct = info.get("procent") if info.get("krillion") else None
+        answer = str(int(pct)) if isinstance(pct, (int, float)) and 0 <= pct <= 100 else ""
+    except Exception as exc:
+        log.warning("Spelscore lezen mislukt: %s", short_reason(exc))
+        answer = ""
+    return jres({"antwoorden": [answer]})
+
+
 async def api_rondvraag(request):
     """Antwoorden van een rondvraag samenvatten (de brug verzamelt ze en stuurt dit overzicht naar jou)."""
     body = await request.json()
@@ -3507,6 +3527,7 @@ async def start_web(tg_app: Application) -> None:
     webapp.router.add_post("/api/groepherinnering", api_groepherinnering)
     webapp.router.add_post("/api/roostergroep", api_roostergroep)
     webapp.router.add_post("/api/rondvraag", api_rondvraag)
+    webapp.router.add_post("/api/spelscore", api_spelscore)
     webapp.router.add_post("/api/groepherinneringen", api_groepherinneringen)
     webapp.router.add_get("/api/agenda", api_agenda)
     webapp.router.add_post("/api/agenda/weg", api_agenda_weg)
