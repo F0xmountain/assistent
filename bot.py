@@ -4936,7 +4936,24 @@ async def train_trips(van: str, naar: str, soort: str = "", tijd: str = "") -> s
         soon = datetime.now(TZ) - timedelta(minutes=1)
         trips = [t for t in trips if (ns_time(t["legs"][0]["origin"].get("actualDateTime", "")
                                               or t["legs"][0]["origin"].get("plannedDateTime", "")) or soon) >= soon]
-    trips = trips[:3]
+    def times(t):
+        o, d = t["legs"][0]["origin"], t["legs"][-1]["destination"]
+        return (ns_time(o.get("actualDateTime", "")) or ns_time(o.get("plannedDateTime", "")),
+                ns_time(d.get("actualDateTime", "")) or ns_time(d.get("plannedDateTime", "")))
+
+    def cancelled(t):
+        return str(t.get("status") or "").upper() in ("CANCELLED", "NOT_POSSIBLE") or any(
+            leg.get("cancelled") for leg in t["legs"])
+    # Ritten die niet rijden en ritten die nergens beter zijn (later of gelijk weg, later aan) weglaten.
+    running = [t for t in trips if not cancelled(t)] or trips
+    good = []
+    for t in running:
+        dep, arr = times(t)
+        if dep and arr and any(u is not t and (times(u)[0] or dep) >= dep and (times(u)[1] or arr) < arr
+                               for u in running):
+            continue
+        good.append(t)
+    trips = (good or running)[:3]
     if not trips:
         return f"Geen reizen gevonden van {from_name} naar {to_name}."
     lines = [f"🚆 {from_name} → {to_name}"]
@@ -5081,8 +5098,8 @@ IMAGE_GEN_RE = re.compile(
     r"portret|kaart|uitnodiging)\b", re.IGNORECASE)
 IMAGE_NOUNS = r"(?:plaatje|afbeelding|foto|tekening|meme|poster|sticker|logo|cartoon|schilderij|illustratie|portret|uitnodiging)"
 IMAGE_VERBS = r"(?:maak|maken|teken|tekenen|genereer|genereren|geef|geven|creëer|creëren|ontwerp|ontwerpen|tover|toveren)"
-IMAGE_ASK_RE = re.compile(rf"\b{IMAGE_VERBS}\b.{{0,30}}\b{IMAGE_NOUNS}\s+(?:van|met|over|voor|waarop|waarin)\b"
-                          rf"|\b{IMAGE_NOUNS}\b.{{0,15}}\b{IMAGE_VERBS}\b", re.IGNORECASE)
+IMAGE_ASK_RE = re.compile(rf"\b{IMAGE_NOUNS}(?:\s+{IMAGE_VERBS})?\s+(?:van|met|over|waarop|waarin)\b", re.IGNORECASE)
+IMAGE_VERB_RE = re.compile(rf"\b{IMAGE_VERBS}\b", re.IGNORECASE)
 IMAGE_EDIT_RE = re.compile(r"^\s*(?:@\S+\s+)?(?:maak|bewerk|verander|tover|teken|zet|doe|geef|plak|voeg|verwijder|"
                            r"haal|vervang|kleur)\b", re.IGNORECASE)
 IMAGE_NOT_RE = re.compile(r"(samenvat|vertaal|uitleg|leg\s+uit|lees|tekst\s+uit|agenda|afspraak|\bbon\b|bonnetje|"
@@ -5097,7 +5114,8 @@ def wants_image(text: str, has_photo: bool) -> bool:
         return False
     if has_photo:
         return bool(IMAGE_EDIT_RE.match(text))
-    return bool(IMAGE_GEN_RE.match(text) or IMAGE_ASK_RE.search(text))
+    # "kan je een foto van een capybara in een helicopter geven?": beeld-woord + werkwoord ergens in de zin
+    return bool(IMAGE_GEN_RE.match(text) or (IMAGE_ASK_RE.search(text) and IMAGE_VERB_RE.search(text)))
 
 
 async def detect_image_model() -> str:
