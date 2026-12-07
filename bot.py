@@ -3764,6 +3764,9 @@ async def ask_gemini(chat_id: int, question: str) -> str:
         )
 
     system += profile_context()
+    if TRAIN_HINT.search(question):
+        system += (" Verzin nooit trein- of vertrektijden. Heb je ze niet, zeg dan dat de eigenaar "
+                   "'trein van A naar B' kan sturen voor de echte tijden van NS.")
     vault = vault_matches(question)
     if VAULT_WORDS.search(question) and not vault:
         vault = load_json(VAULT_FILE)[-30:]
@@ -4075,9 +4078,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
         await msg.reply_text(roster_answer)
         return
     await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
-    train = await train_command(text)
+    train = await train_command(text) or await train_natural(msg.chat_id, text)
     if train:
         await msg.reply_text(train)
+        remember(msg.chat_id, text, train)
         return
 
     url_match = URL_RE.search(text)
@@ -4804,7 +4808,12 @@ async def train_trips(van: str, naar: str, soort: str = "", tijd: str = "") -> s
         if (soort or "").lower() in ("voor", "aankomst"):
             params["searchForArrival"] = "true"
     data = await ns_get("/reisinformatie-api/api/v3/trips", params)
-    trips = [t for t in data.get("trips") or [] if t.get("legs")][:4]
+    trips = [t for t in data.get("trips") or [] if t.get("legs")]
+    if not tijd:   # geen treinen tonen die al weg zijn
+        soon = datetime.now(TZ) - timedelta(minutes=1)
+        trips = [t for t in trips if (ns_time(t["legs"][0]["origin"].get("actualDateTime", "")
+                                              or t["legs"][0]["origin"].get("plannedDateTime", "")) or soon) >= soon]
+    trips = trips[:4]
     if not trips:
         return f"Geen reizen gevonden van {from_name} naar {to_name}."
     lines = [f"🚆 {from_name} → {to_name}"]
@@ -4861,6 +4870,56 @@ async def train_command(text: str) -> str | None:
             return await train_departures(dep.group("station"))
         return await train_trips(trip.group("van") or HOME_STATION, trip.group("naar"),
                                  trip.group("soort") or "", trip.group("tijd") or "")
+    except LookupError as exc:
+        return str(exc)
+    except Exception as exc:
+        log.warning("NS mislukt: %s", exc)
+        return f"Treininfo ophalen lukte niet ({short_reason(exc)})."
+
+
+# Gewone zinnen ("ik wil zo de trein van Amsterdam Zuid naar Utrecht", "komende tijden")
+# leest Gemini eerst uit; daarna haalt de bot de echte tijden bij NS op. Gemini verzint ze dus nooit.
+TRAIN_HINT = re.compile(r"\b(tr[ae]?[iw]n\w*|treinen|ns|sprinter|intercity|spoor|vertrek\w*|overstap\w*|station)\b"
+                        r"|\bvan\s+\S.*\bnaar\s+\S", re.IGNORECASE)
+TRAIN_EXTRACT_PROMPT = (
+    "Je leest een bericht (met het gesprek ervoor) aan een assistent. Gaat het over treintijden of een "
+    "treinreis in Nederland of net over de grens, nu of op een tijdstip? Geef JSON: {\"trein\": true/false, "
+    "\"soort\": \"reis\" (van A naar B) of \"vertrek\" (vertrektijden van één station), \"van\": volledige "
+    "stationsnaam of \"\", \"naar\": volledige stationsnaam of \"\", \"tijd\": \"HH:MM\" of \"\" (leeg = nu), "
+    "\"aankomst\": true als de tijd een aankomsttijd is}. Schrijf afkortingen voluit (ams zuid = Amsterdam "
+    "Zuid, utrecht = Utrecht Centraal, adam cs = Amsterdam Centraal). Een vervolgvraag zoals 'komende "
+    "tijden' of 'en later?' hoort bij de vorige treinvraag: neem dan die stations over. Typfouten mogen. "
+    "Geen treinvraag (bijvoorbeeld een afspraak verzetten van maandag naar dinsdag): trein false."
+)
+
+
+async def train_natural(chat_id: int, text: str) -> str | None:
+    """Treinvraag in gewone taal: Gemini leest de stations uit, NS geeft de echte tijden."""
+    if not NS_API_KEY:
+        return None
+    hist = [c for c in history[chat_id] if c.parts]
+    last_user = next((c.parts[0].text or "" for c in reversed(hist) if c.role == "user"), "")
+    if not TRAIN_HINT.search(text) and not TRAIN_HINT.search(last_user):
+        return None
+    before = "\n".join(f"{'Eigenaar' if c.role == 'user' else 'Assistent'}: {(c.parts[0].text or '')[:300]}"
+                       for c in hist[-4:])
+    try:
+        response = await generate(f"Gesprek ervoor:\n{before or '(geen)'}\n\nNieuw bericht: {text}\n"
+                                  f"Nu: {fmt(datetime.now(TZ))}. Thuisstation: {HOME_STATION}.",
+                                  TRAIN_EXTRACT_PROMPT, json_output=True)
+        data = json.loads(response.text or "{}")
+    except Exception as exc:
+        log.warning("Treinvraag uitlezen mislukt: %s", exc)
+        return None
+    if not data.get("trein"):
+        return None
+    van, naar, tijd = str(data.get("van") or ""), str(data.get("naar") or ""), str(data.get("tijd") or "")
+    if not re.fullmatch(r"\d{1,2}[:.]\d{2}", tijd):
+        tijd = ""
+    try:
+        if data.get("soort") == "vertrek" or not naar:
+            return await train_departures(van or HOME_STATION)
+        return await train_trips(van or HOME_STATION, naar, "aankomst" if data.get("aankomst") else "om", tijd)
     except LookupError as exc:
         return str(exc)
     except Exception as exc:
