@@ -4875,10 +4875,11 @@ async def train_trips(van: str, naar: str, soort: str = "", tijd: str = "") -> s
         soon = datetime.now(TZ) - timedelta(minutes=1)
         trips = [t for t in trips if (ns_time(t["legs"][0]["origin"].get("actualDateTime", "")
                                               or t["legs"][0]["origin"].get("plannedDateTime", "")) or soon) >= soon]
-    trips = trips[:4]
+    trips = trips[:3]
     if not trips:
         return f"Geen reizen gevonden van {from_name} naar {to_name}."
     lines = [f"🚆 {from_name} → {to_name}"]
+    summary = ""
     for t in trips:
         legs = t["legs"]
         first, last = legs[0], legs[-1]
@@ -4888,7 +4889,10 @@ async def train_trips(van: str, naar: str, soort: str = "", tijd: str = "") -> s
         product = (first.get("product") or {}).get("shortCategoryName") or (first.get("product") or {}).get("categoryCode") or ""
         mins = t.get("actualDurationInMinutes") or t.get("plannedDurationInMinutes") or "?"
         transfers = t.get("transfers", len(legs) - 1)
-        line = f"• {dep} → {arr}, {mins} min, {product} spoor {track}, {transfers}x overstappen"
+        line = f"• {dep} → {arr} (spoor {track})"
+        if not summary:
+            summary = (f"Rit {mins} min met de {product or 'trein'}, "
+                       + ("direct." if not transfers else f"{transfers}x overstappen."))
         status = str(t.get("status") or "").upper()
         if status in ("CANCELLED", "NOT_POSSIBLE") or any(leg.get("cancelled") for leg in legs):
             line += " ❌ rijdt niet"
@@ -4897,8 +4901,9 @@ async def train_trips(van: str, naar: str, soort: str = "", tijd: str = "") -> s
         lines.append(line)
     msg = ((trips[0].get("primaryMessage") or {}).get("message") or {}).get("text") if isinstance(
         (trips[0].get("primaryMessage") or {}).get("message"), dict) else (trips[0].get("primaryMessage") or {}).get("title")
+    lines.append(summary)
     if msg:
-        lines.append(f"⚠️ {str(msg)[:200]}")
+        lines.append(f"⚠️ {str(msg)[:150]}")
     return "\n".join(lines)
 
 
@@ -5013,6 +5018,10 @@ IMAGE_GEN_RE = re.compile(
     r"^\s*(?:@\S+\s+)?(?:maak|teken|genereer|ontwerp|tover)\s+(?:eens\s+)?(?:me\s+|mij\s+|ons\s+)?(?:een\s+)?"
     r"(?:\w+\s+){0,2}?(?:plaatje|afbeelding|foto|tekening|meme|poster|sticker|logo|cartoon|schilderij|illustratie|"
     r"portret|kaart|uitnodiging)\b", re.IGNORECASE)
+IMAGE_NOUNS = r"(?:plaatje|afbeelding|foto|tekening|meme|poster|sticker|logo|cartoon|schilderij|illustratie|portret|uitnodiging)"
+IMAGE_VERBS = r"(?:maak|maken|teken|tekenen|genereer|genereren|geef|geven|creëer|creëren|ontwerp|ontwerpen|tover|toveren)"
+IMAGE_ASK_RE = re.compile(rf"\b{IMAGE_VERBS}\b.{{0,30}}\b{IMAGE_NOUNS}\s+(?:van|met|over|voor|waarop|waarin)\b"
+                          rf"|\b{IMAGE_NOUNS}\b.{{0,15}}\b{IMAGE_VERBS}\b", re.IGNORECASE)
 IMAGE_EDIT_RE = re.compile(r"^\s*(?:@\S+\s+)?(?:maak|bewerk|verander|tover|teken|zet|doe|geef|plak|voeg|verwijder|"
                            r"haal|vervang|kleur)\b", re.IGNORECASE)
 IMAGE_NOT_RE = re.compile(r"(samenvat|vertaal|uitleg|leg\s+uit|lees|tekst\s+uit|agenda|afspraak|\bbon\b|bonnetje|"
@@ -5025,7 +5034,9 @@ def wants_image(text: str, has_photo: bool) -> bool:
     text = text or ""
     if IMAGE_NOT_RE.search(text):
         return False
-    return bool(IMAGE_EDIT_RE.match(text)) if has_photo else bool(IMAGE_GEN_RE.match(text))
+    if has_photo:
+        return bool(IMAGE_EDIT_RE.match(text))
+    return bool(IMAGE_GEN_RE.match(text) or IMAGE_ASK_RE.search(text))
 
 
 async def detect_image_model() -> str:
