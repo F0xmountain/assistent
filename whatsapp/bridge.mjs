@@ -803,7 +803,8 @@ async function ownerPlanCommand(sock, m) {
   const ask = text.match(/^vraag\s+(?:in|aan)\s+(?:de\s+groep\s+)?(.+?)(?:\s+tot\s+(\d{1,2}(?:[:.]\d{2})?))?\s*:\s*([\s\S]+)$/i)
     || text.match(/^vraag\s+(?:in|aan)\s+(?:de\s+groep\s+)?(\S+(?:\s\S+)?)()\s+((?:wie|of|wat|wanneer|hoeveel|welke|waar)\b[\s\S]+?)(?:\s+en\s+(?:meld|laat|vertel|zeg|stuur)\b[\s\S]*)?$/i);
   const plan = !ask && text.match(/^(?:stuur|zeg)\s+(.+?)\s+(?:naar|in|tegen)\s+(?:de\s+groep\s+)?([^:]+?)\s*:\s*([\s\S]+)$/i);
-  const remind = !ask && !plan && text.match(/^herinner\s+(?!me\b|mij\b|ons\b|de\s+groep\b)([^\s:]+)\s+([^:][\s\S]+)$/i);
+  // "herinner Lange Leidse: ..." (met dubbele punt) is een groepsherinnering, die regelt ownerGroupCommand.
+  const remind = !ask && !plan && !/^herinner\s+[^:]+:(?!\d)/i.test(text) && text.match(/^herinner\s+(?!me\b|mij\b|ons\b|de\s+groep\b)([^\s:]+)\s+([^:][\s\S]+)$/i);
   if (!ask && !plan && !remind) return null;
   let found;
   try {
@@ -813,7 +814,14 @@ async function ownerPlanCommand(sock, m) {
     return `Kon de groepen niet ophalen (${e.message}).`;
   }
   if (!found.length) {
-    if (remind) return null;   // "herinner morgen ..." e.d.: gewoon naar de bot
+    if (remind) {
+      // "herinner morgen ..." is voor jezelf (gaat naar de bot). Lijkt het op een naam of nummer, dan zeggen we het.
+      const w = remind[1];
+      const timeWord = /^(morgen|vandaag|overmorgen|vanavond|vanmiddag|vanochtend|vannacht|straks|zo|om|over|elke|iedere|elk|volgende|komende|deze|aan|dat|het|de|een|in|op|eens|nog|even|maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|ma|di|wo|do|vr|za|zo)$/i;
+      if (timeWord.test(w) || !(/^[A-ZÀ-Ý]/.test(w) || /^[+\d][\d-]{7,}$/.test(w))) return null;
+      return `${w} heeft nog geen toegang tot de bot, dus ik kan ${w} geen herinnering sturen. ` +
+        `Stuur eerst het contact van ${w} hierheen en kies een rang (bijvoorbeeld C).`;
+    }
     return `Ik vind geen groep of persoon "${(ask || plan)[ask ? 1 : 2]}". Personen moeten toegang hebben (toegang 06... B).`;
   }
   if (found.length > 1) return `Meerdere passen: ${found.map((g) => g.subject).join(", ")}. Wees iets preciezer.`;
