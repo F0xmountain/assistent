@@ -168,7 +168,7 @@ async function askBot(body) {
   if (!res.ok) throw new Error(`bot gaf ${res.status}`);
   const data = await res.json();
   return { texts: data.antwoorden || [], voices: data.spraak || [], docs: data.documenten || [],
-    fotos: data.fotos || [] };
+    fotos: data.fotos || [], opnieuw: data.opnieuw || "" };
 }
 
 async function sendVoice(jid, b64, quoted) {
@@ -1276,6 +1276,13 @@ async function handle(sock, m) {
     out = { texts: [`Er ging iets mis met de assistent (${e.message}). Telegram werkt mogelijk wel.`], voices: [], docs: [], fotos: [] };
   }
   await sock.sendPresenceUpdate("paused", jid);
+  if (out.opnieuw && !isGroup) {
+    // De slimme verdeler in de bot heeft je zin omgezet naar een vaste opdracht voor groepen of personen.
+    const fake = { ...m, message: { conversation: out.opnieuw } };
+    const r = ownerAutoCommand(fake) || (await ownerPlanCommand(sock, fake)) || (await ownerGroupCommand(sock, fake))
+      || (await ownerNaturalGroupCommand(sock, fake));
+    out.texts.unshift(r || `Dat lukte niet (ik las: "${out.opnieuw}"). Probeer het iets anders te zeggen.`);
+  }
   await sendPhotos(sock, jid, out.fotos, isGroup ? m : null);
   const texts = out.texts.length || out.voices.length || out.docs.length || out.fotos.length ? out.texts : ["(geen antwoord)"];
   for (const [i, r] of texts.entries()) {
