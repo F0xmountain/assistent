@@ -580,6 +580,89 @@ function parseRank(word) {
 }
 
 // Beheerberichten van de eigenaar. Geeft een antwoord, of null als het geen beheerbericht is.
+// ---------- Automatische antwoorden ----------
+// Jij stelt privé in: als Jan stuurt "wie heeft iets nodig van de AH" antwoord "27 stroopwafels"
+// (ook: als iedereen stuurt ..., als 0612345678 stuurt ...). Bekijken: autoantwoorden.
+// Weghalen: autoantwoord weg 2. Werkt in privéchats met de bot en in groepen, ook zonder @.
+// De bot vergelijkt berichten alleen met jouw regels, op deze laptop; er wordt niets bewaard
+// en niets gaat naar Gemini. Per regel per chat hooguit één antwoord per 10 minuten.
+
+const AUTO_FILE = "/opt/assistent/data/whatsapp-autoantwoord.json";
+const AUTO_MAX = 30;
+let autoRules = [];
+try { autoRules = JSON.parse(fs.readFileSync(AUTO_FILE, "utf8")); } catch {}
+const autoLast = new Map();   // "regel|chat" -> tijdstip
+
+function saveAuto() {
+  try { fs.writeFileSync(AUTO_FILE, JSON.stringify(autoRules, null, 1)); } catch (e) { say(`Autoantwoord opslaan mislukt: ${e.message}`); }
+}
+
+function normText(t) {
+  return String(t || "").toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function autoMatches(rule, text) {
+  const msg = normText(text), trig = normText(rule.tekst);
+  if (!msg || !trig) return false;
+  if ((" " + msg + " ").includes(" " + trig + " ")) return true;   // hele woorden
+  // Kleine verschillen mogen ("wie heeft er iets nodig van de ah?"): 80% van de woorden moet erin staan.
+  const words = trig.split(" ").filter((w) => w.length > 1);
+  const have = new Set(msg.split(" "));
+  return words.length >= 3 && words.filter((w) => have.has(w)).length / words.length >= 0.8;
+}
+
+function autoWho(rule) {
+  return rule.wie === "*" ? "iedereen" : /^\d+$/.test(rule.wie) ? `+${rule.wie}` : rule.wie;
+}
+
+function ownerAutoCommand(m) {
+  const text = messageText(m);
+  if (/^\s*auto\s*antwoorden\s*\??\s*$/i.test(text)) {
+    if (!autoRules.length) return 'Nog geen automatische antwoorden. Voorbeeld: als Jan stuurt "wie heeft iets nodig van de AH" antwoord "27 stroopwafels"';
+    return "🤖 Automatische antwoorden:\n" + autoRules.map((r, i) =>
+      `${i + 1}. als ${autoWho(r)} stuurt "${r.tekst}" → "${r.antwoord}"`).join("\n") + "\n\nWeghalen: autoantwoord weg 2";
+  }
+  const del = text.match(/^\s*auto\s*antwoord\s+(?:weg|verwijder|wis)\s+(\d+)\s*$/i);
+  if (del) {
+    const r = autoRules[Number(del[1]) - 1];
+    if (!r) return "Dat nummer bestaat niet. Kijk bij: autoantwoorden";
+    autoRules = autoRules.filter((x) => x !== r);
+    saveAuto();
+    return `Weggehaald: als ${autoWho(r)} stuurt "${r.tekst}".`;
+  }
+  const set = text.match(/^\s*als\s+(.+?)\s+(?:stuurt|zegt|vraagt|appt|typt)\s*:?\s*["“”'‘’]?([\s\S]+?)["“”'‘’]?\s*,?\s+(?:antwoord|zeg|stuur)\s*:?\s*["“”'‘’]?([\s\S]+?)["“”'‘’]?\s*$/i);
+  if (!set) return null;
+  let wie = set[1].trim().replace(/^(?:de\s+|het\s+)/i, "");
+  if (/^(iemand|iedereen|wie dan ook|een persoon|elke persoon)$/i.test(wie)) wie = "*";
+  else if (/^[+\d][\d\s-]{7,}$/.test(wie)) wie = normalizeNumber(wie);
+  else wie = wie.toLowerCase().slice(0, 40);
+  const tekst = set[2].trim().slice(0, 200), antwoord = set[3].trim().slice(0, 1000);
+  if (normText(tekst).length < 2) return "Die tekst is te kort om op te reageren.";
+  if (autoRules.length >= AUTO_MAX) return `Je hebt al ${AUTO_MAX} automatische antwoorden. Haal er eerst een weg.`;
+  autoRules.push({ wie, tekst, antwoord });
+  saveAuto();
+  return `✅ Automatisch antwoord: als ${autoWho({ wie })} stuurt "${tekst}", antwoord ik "${antwoord}".\n(Alles zien: autoantwoorden)`;
+}
+
+async function autoReply(sock, m, jid, numbers) {
+  if (!autoRules.length) return false;
+  const text = stripMentions(messageText(m));
+  if (!text) return false;
+  const name = String(m.pushName || "").toLowerCase();
+  for (const [i, r] of autoRules.entries()) {
+    const fromOk = r.wie === "*" || numbers.includes(r.wie) || (name && !/^\d+$/.test(r.wie) && name.includes(r.wie));
+    if (!fromOk || !autoMatches(r, text)) continue;
+    const key = `${r.tekst}|${jid}`;
+    if (Date.now() - (autoLast.get(key) || 0) < 600_000) return true;
+    autoLast.set(key, Date.now());
+    say(`Automatisch antwoord ${i + 1} in ${jid}.`);
+    await sock.sendMessage(jid, { text: toWhatsApp(r.antwoord) }, { quoted: m });
+    return true;
+  }
+  return false;
+}
+
 function ownerAccessCommand(m) {
   const c = m.message || {};
   const card = c.contactMessage || c.contactsArrayMessage?.contacts?.[0];
@@ -925,6 +1008,10 @@ async function handle(sock, m) {
   const numbers = senderNumbers(m.key);
   const allowed = numbers.some((n) => ALLOWED.includes(n));
 
+  // Automatische antwoorden (jouw regels). Niet voor jouw eigen privéberichten (daar stel je ze in)
+  // en niet voor geblokkeerde afzenders.
+  if (!(allowed && !isGroup) && rankOf(numbers) !== "ZWART" && (await autoReply(sock, m, jid, numbers))) return;
+
   if (isGroup) {
     // In groepen reageert de bot alleen als hij aangesproken wordt (@ of reactie op hem).
     if (!addressesBot(sock, m)) return;
@@ -970,7 +1057,7 @@ async function handle(sock, m) {
 
   // Jouw eigen beheerberichten (toegang, contact delen, naar groep sturen) handelt de brug zelf af.
   if (!isGroup) {
-    const reply = (await ownerGroupCommand(sock, m)) || ownerAccessCommand(m);
+    const reply = ownerAutoCommand(m) || (await ownerGroupCommand(sock, m)) || ownerAccessCommand(m);
     if (reply) {
       await sock.sendMessage(jid, { text: reply });
       return;
