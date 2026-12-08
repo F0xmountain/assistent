@@ -5857,6 +5857,44 @@ CONFIRM_RE = re.compile(r"^\s*(toegang\s+\S.*\b(a|b|c|zwart|weg)\s*$|stuur\b|zeg
 YES_RE = re.compile(r"^\s*(ja|jep|jawel|yes|ok(?:é|e|ay)?|klopt|prima|doe maar|graag|top|akkoord|goed)\b[\s.!👍]*$", re.IGNORECASE)
 NO_RE = re.compile(r"^\s*(nee|nope|no|stop|laat maar|toch niet|annuleer)\b[\s.!]*$", re.IGNORECASE)
 pending_actions: dict = {}   # chat_id -> {"acties": [opdracht], "tot": tijdstip}
+pending_ranks: dict = {}     # chat_id -> {"nummers": [...], "tot": tijdstip}: de assistent vroeg welke rang
+RANK_ASK_RE = re.compile(r"\brang\b.*\?", re.IGNORECASE | re.DOTALL)
+RANK_NUM_RE = re.compile(r"(?:\+31\s?6|\b06)[\s-]?\d(?:[\s-]?\d){7}")
+RANK_REPLY_RE = re.compile(r"^\s*(?:allebei|beide|allemaal|geef|doe)?\s*(?:(?:rang\s+)?(?:a|b|c|zwart)\b[\s,/&.!]*(?:en\s+)?)+(?:allebei|beide|allemaal)?[\s.!]*$", re.IGNORECASE)
+
+
+def remember_rank_question(chat_id: int, answer: str) -> None:
+    """Vroeg de assistent welke rang iemand krijgt? Onthoud de nummers, zodat 'B' of 'B C' zonder Gemini werkt."""
+    nums = []
+    for n in RANK_NUM_RE.findall(answer):
+        n = re.sub(r"[\s-]", "", n).replace("+31", "0")
+        if n not in nums:
+            nums.append(n)
+    if nums and RANK_ASK_RE.search(answer):
+        pending_ranks[chat_id] = {"nummers": nums, "tot": time.monotonic() + 1800}
+    else:
+        pending_ranks.pop(chat_id, None)
+
+
+async def answer_rank(msg, text: str):
+    """Antwoord op de rangvraag ('B', 'B B', 'B en C'). Geeft het antwoord terug, of None."""
+    p = pending_ranks.get(msg.chat_id)
+    if not p or p["tot"] < time.monotonic() or not RANK_REPLY_RE.match(text):
+        return None
+    ranks = [r.upper() if len(r) == 1 else r.lower()
+             for r in re.findall(r"\b(a|b|c|zwart)\b", re.sub(r"\brang\b", "", text, flags=re.IGNORECASE), re.IGNORECASE)]
+    nums = p["nummers"]
+    if len(ranks) == 1:
+        ranks = ranks * len(nums)
+    elif len(set(ranks)) == 1:
+        ranks = [ranks[0]] * len(nums)
+    if len(ranks) != len(nums):
+        return None
+    pending_ranks.pop(msg.chat_id, None)
+    results = []
+    for num, rank in zip(nums, ranks):
+        results.append(await bridge_call("/opdracht", {"tekst": f"toegang {num} {rank}"}) or f"Dat lukte niet voor {num}.")
+    return "\n".join(results)
 
 
 def describe_order(order: str) -> str:
@@ -5900,6 +5938,8 @@ async def agent_turn(update, context, text: str) -> bool:
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
     )
     msg_answer = await confirm_pending(msg, text)
+    if msg_answer is None:
+        msg_answer = await answer_rank(msg, text)
     if msg_answer is not None:
         await msg.reply_text(msg_answer)
         remember(msg.chat_id, text, msg_answer)
@@ -5913,6 +5953,7 @@ async def agent_turn(update, context, text: str) -> bool:
             if not used and (not answer or answer.upper().startswith("VRAAG")):
                 return False
             answer = answer or "\n".join(used[-1:]) or "Gedaan."
+            remember_rank_question(msg.chat_id, answer)
             await msg.reply_text(answer)
             remember(msg.chat_id, text, answer)
             return True
