@@ -839,6 +839,35 @@ async function groupMembersList(sock, jid) {
   return out;
 }
 
+// Voor de assistent in de bot: leden van een groep als tekst (naam, nummer, rang).
+async function membersText(sock, groep) {
+  if (!groep.trim()) return "Welke groep?";
+  let found;
+  try { found = await findGroup(sock, groep); } catch (e) { return `Kon de groepen niet ophalen (${e.message}).`; }
+  if (!found.length) return `Ik vind geen groep "${groep}". Zit de bot erin?`;
+  if (found.length > 1) return `Meerdere groepen passen: ${found.map((g) => g.subject).join(", ")}. Vraag welke.`;
+  const g = found[0];
+  let leden;
+  try { leden = await groupMembersList(sock, g.id); } catch (e) { return `Kon de leden van ${g.subject} niet ophalen (${e.message}).`; }
+  const regels = leden.map((x) => {
+    const rang = rankOf([x.id]);
+    return `- ${x.naam || "naam onbekend"} (${x.verborgen ? "nummer verborgen" : prettyNumber(x.id)})${rang ? `, rang ${rankName(rang)}` : ""}`;
+  });
+  return `Leden van ${g.subject} (zonder jou en de bot):\n${regels.join("\n") || "- niemand"}`;
+}
+
+// Voor de assistent in de bot: een vaste opdracht uitvoeren alsof jij die in je eigen chat typte.
+async function ownerOrder(sock, tekst) {
+  tekst = tekst.trim();
+  if (!tekst) return "Lege opdracht.";
+  const jid = `${ALLOWED[0]}@s.whatsapp.net`;
+  const fake = { key: { remoteJid: jid, fromMe: false, id: `opdracht-${Date.now()}` }, message: { conversation: tekst } };
+  const r = /^toegang\b/i.test(tekst) ? await ownerAccessCommand(sock, fake)
+    : ownerAutoCommand(fake) || (await ownerPlanCommand(sock, fake)) || (await ownerGroupCommand(sock, fake))
+      || (await ownerNaturalGroupCommand(sock, fake)) || (await ownerAccessCommand(sock, fake));
+  return r || "";
+}
+
 // Telefoonnummer bij een lid-nummer, als WhatsApp dat prijsgeeft.
 async function phoneFor(sock, entry) {
   if (entry.nr) return entry.nr;
