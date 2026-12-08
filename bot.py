@@ -4309,6 +4309,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
             if await agent_turn(update, context, text):
                 return
             kind, order = "vraag", ""
+        except GeminiBusy as exc:
+            # Niet nog eens de verdeler en het gewone antwoord proberen: die lopen tegen hetzelfde aan.
+            reason = str(exc)
+            await msg.reply_text(
+                "⏳ Gemini (Google) is nu " + ("aan zijn gratis limiet" if "limiet" in reason else "overbelast")
+                + ". Probeer het over een paar minuten opnieuw.")
+            return
         except Exception as exc:
             log.warning("Assistent met functies mislukt, oude verdeler: %s", short_reason(exc))
             kind, order = await route_message(msg.chat_id, text)
@@ -5813,6 +5820,13 @@ async def run_bot_order(update, context, order: str) -> str:
     return ("\n".join(strip_tags(r) for r in sub.replies) or "(uitgevoerd)") + extra
 
 
+AGENT_LAST_RESORT = ["gemini-3.5-flash-lite"]
+
+
+class GeminiBusy(Exception):
+    """Alle modellen overbelast of limiet op: meteen eerlijk melden in plaats van blijven proberen."""
+
+
 async def agent_generate(contents, config):
     """Zoals generate(), maar met functies: hoofdmodel, bij drukte het reservemodel."""
     global main_busy_until
@@ -5820,6 +5834,8 @@ async def agent_generate(contents, config):
     models = [GEMINI_MODEL] + ([fallback_model] if fallback_model else [])
     if fallback_model and time.monotonic() < main_busy_until:
         models.reverse()
+    # Laatste redmiddel: een licht model met een eigen gratis limiet.
+    models += [m for m in AGENT_LAST_RESORT if m not in models]
     last = None
     for model in models:
         try:
@@ -5832,7 +5848,7 @@ async def agent_generate(contents, config):
             if model == GEMINI_MODEL:
                 main_busy_until = time.monotonic() + 600
             log.warning("Assistent: %s lukte niet (%s).", model, short_reason(exc))
-    raise last
+    raise GeminiBusy(short_reason(last)) from last
 
 
 # Acties naar anderen of rechten: eerst bevestigen ("ja"), dan pas uitvoeren.
