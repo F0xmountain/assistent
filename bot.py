@@ -5857,7 +5857,12 @@ CONFIRM_RE = re.compile(r"^\s*(toegang\s+\S.*\b(a|b|c|zwart|weg)\s*$|stuur\b|zeg
 YES_RE = re.compile(r"^\s*(ja|jep|jawel|yes|ok(?:é|e|ay)?|klopt|prima|doe maar|graag|top|akkoord|goed)\b[\s.!👍]*$", re.IGNORECASE)
 NO_RE = re.compile(r"^\s*(nee|nope|no|stop|laat maar|toch niet|annuleer)\b[\s.!]*$", re.IGNORECASE)
 pending_actions: dict = {}   # chat_id -> {"acties": [opdracht], "tot": tijdstip}
-pending_ranks: dict = {}     # chat_id -> {"nummers": [...], "tot": tijdstip}: de assistent vroeg welke rang
+pending_ranks: dict = {}     # chat_id -> {"doelen": [nummer of 'namen uit groep'], "tot": tijdstip}: rangvraag open
+ORDER_RANK_RE = re.compile(r"^\s*toegang\s+(.+?)\s+(?:rang\s+)?(a|b|c|zwart|weg|\?)\s*$", re.IGNORECASE)
+# Noemde de eigenaar zelf een rang? Anders kiest de bot nooit zelf, maar vraagt het.
+OWNER_RANK_RE = re.compile(r"\brang\s*([abc]|zwart)\b|\b(zwart|onbeperkt|weghalen|afnemen|intrekken|blokkeer\w*)\b|"
+                           r"(?-i:\b[ABC]\b)|\b\d\s*(?:vragen|per dag)", re.IGNORECASE)
+NO_PREFIX_RE = re.compile(r"^\s*(?:nee|nope|no|toch|liever|maak er|maak het)\b[\s,.!:;-]*(?:maar\s+|toch\s+|liever\s+)?", re.IGNORECASE)
 RANK_ASK_RE = re.compile(r"\brang\b.*\?", re.IGNORECASE | re.DOTALL)
 RANK_NUM_RE = re.compile(r"(?:\+31\s?6|\b06)[\s-]?\d(?:[\s-]?\d){7}")
 RANK_REPLY_RE = re.compile(r"^\s*(?:allebei|beide|allemaal|geef|doe)?\s*(?:(?:rang\s+)?(?:a|b|c|zwart)\b[\s,/&.!]*(?:en\s+)?)+(?:allebei|beide|allemaal)?[\s.!]*$", re.IGNORECASE)
@@ -5865,36 +5870,61 @@ RANK_REPLY_RE = re.compile(r"^\s*(?:allebei|beide|allemaal|geef|doe)?\s*(?:(?:ra
 
 def remember_rank_question(chat_id: int, answer: str) -> None:
     """Vroeg de assistent welke rang iemand krijgt? Onthoud de nummers, zodat 'B' of 'B C' zonder Gemini werkt."""
+    nums = numbers_in(answer)
+    if nums and RANK_ASK_RE.search(answer):
+        pending_ranks[chat_id] = {"doelen": nums, "tot": time.monotonic() + 1800}
+    else:
+        pending_ranks.pop(chat_id, None)
+
+
+def numbers_in(text: str) -> list:
     nums = []
-    for n in RANK_NUM_RE.findall(answer):
+    for n in RANK_NUM_RE.findall(text):
         n = re.sub(r"[\s-]", "", n).replace("+31", "0")
         if n not in nums:
             nums.append(n)
-    if nums and RANK_ASK_RE.search(answer):
-        pending_ranks[chat_id] = {"nummers": nums, "tot": time.monotonic() + 1800}
-    else:
-        pending_ranks.pop(chat_id, None)
+    return nums
+
+
+def rank_targets(orders: list) -> list:
+    """Uit toegang-opdrachten de mensen halen: nummers als die erin staan, anders 'namen uit groep'."""
+    doelen = []
+    for order in orders:
+        m = ORDER_RANK_RE.match(order)
+        wie = m.group(1) if m else order
+        doelen += numbers_in(wie) or [wie.strip()]
+    return doelen
+
+
+def parse_ranks(text: str, count: int):
+    """'B', 'B B', 'allebei B', 'B en C' -> lijst rangen voor count mensen, of None."""
+    text = NO_PREFIX_RE.sub("", text, count=1)
+    if not RANK_REPLY_RE.match(text):
+        return None
+    ranks = [r.upper() if len(r) == 1 else r.lower()
+             for r in re.findall(r"\b(a|b|c|zwart)\b", re.sub(r"\brang\b", "", text, flags=re.IGNORECASE), re.IGNORECASE)]
+    if len(set(ranks)) == 1:
+        ranks = [ranks[0]] * count
+    return ranks if len(ranks) == count else None
+
+
+async def give_ranks(doelen: list, ranks: list) -> str:
+    results = []
+    for wie, rank in zip(doelen, ranks):
+        results.append(await bridge_call("/opdracht", {"tekst": f"toegang {wie} {rank}"}) or f"Dat lukte niet voor {wie}.")
+    return "\n".join(results)
 
 
 async def answer_rank(msg, text: str):
     """Antwoord op de rangvraag ('B', 'B B', 'B en C'). Geeft het antwoord terug, of None."""
     p = pending_ranks.get(msg.chat_id)
-    if not p or p["tot"] < time.monotonic() or not RANK_REPLY_RE.match(text):
+    if not p or p["tot"] < time.monotonic():
         return None
-    ranks = [r.upper() if len(r) == 1 else r.lower()
-             for r in re.findall(r"\b(a|b|c|zwart)\b", re.sub(r"\brang\b", "", text, flags=re.IGNORECASE), re.IGNORECASE)]
-    nums = p["nummers"]
-    if len(ranks) == 1:
-        ranks = ranks * len(nums)
-    elif len(set(ranks)) == 1:
-        ranks = [ranks[0]] * len(nums)
-    if len(ranks) != len(nums):
+    ranks = parse_ranks(text, len(p["doelen"]))
+    if not ranks:
         return None
     pending_ranks.pop(msg.chat_id, None)
-    results = []
-    for num, rank in zip(nums, ranks):
-        results.append(await bridge_call("/opdracht", {"tekst": f"toegang {num} {rank}"}) or f"Dat lukte niet voor {num}.")
-    return "\n".join(results)
+    return await give_ranks(p["doelen"], ranks)
 
 
 def describe_order(order: str) -> str:
@@ -5912,6 +5942,13 @@ async def confirm_pending(msg, text: str):
     if not p or p["tot"] < time.monotonic():
         pending_actions.pop(msg.chat_id, None)
         return None
+    if all(ORDER_RANK_RE.match(o) for o in p["acties"]):
+        # "nee B B" of gewoon "B": andere rang dan voorgesteld, meteen zo doen.
+        doelen = rank_targets(p["acties"])
+        ranks = parse_ranks(text, len(doelen))
+        if ranks:
+            pending_actions.pop(msg.chat_id, None)
+            return await give_ranks(doelen, ranks)
     if NO_RE.match(text):
         pending_actions.pop(msg.chat_id, None)
         return "Oké, niets gedaan."
@@ -5944,7 +5981,8 @@ async def agent_turn(update, context, text: str) -> bool:
         await msg.reply_text(msg_answer)
         remember(msg.chat_id, text, msg_answer)
         return True
-    used, to_confirm = [], []
+    used, to_confirm, ask_rank = [], [], []
+    owner_named_rank = bool(OWNER_RANK_RE.search(text))
     for _ in range(5):
         response = await agent_generate(contents, config)
         calls = response.function_calls or []
@@ -5965,6 +6003,10 @@ async def agent_turn(update, context, text: str) -> bool:
             log.info("Assistent: %s(%s)", call.name, arg[:120])
             if call.name == "opdracht":
                 result = await run_bot_order(update, context, arg)
+            elif call.name == "whatsapp" and ORDER_RANK_RE.match(arg) and not owner_named_rank \
+                    and ORDER_RANK_RE.match(arg).group(2).lower() != "weg":
+                ask_rank.append(arg)   # rang niet genoemd: de bot kiest nooit zelf, hij vraagt het
+                result = "Klaargezet; de bot vraagt de eigenaar welke rang."
             elif call.name == "whatsapp" and CONFIRM_RE.match(arg):
                 to_confirm.append(arg)
                 result = "Klaargezet; de bot vraagt de eigenaar om bevestiging."
@@ -5980,6 +6022,16 @@ async def agent_turn(update, context, text: str) -> bool:
             used.append(result)
             parts.append(types.Part.from_function_response(name=call.name, response={"resultaat": result[:3000]}))
         contents.append(types.Content(role="user", parts=parts))
+        if ask_rank:
+            doelen = rank_targets(ask_rank)
+            pending_ranks[msg.chat_id] = {"doelen": doelen, "tot": time.monotonic() + 1800}
+            answer = ("Welke rang krijgt " + " en ".join(doelen) + "?\n"
+                      "A = onbeperkt, B = 5 vragen per dag, C = 2 vragen per dag, zwart = genegeerd.\n"
+                      + ("Antwoord bijvoorbeeld: B, of " + " ".join(["B"] * len(doelen)) + " (één per persoon)."
+                         if len(doelen) > 1 else "Antwoord met A, B, C of zwart."))
+            await msg.reply_text(answer)
+            remember(msg.chat_id, text, answer)
+            return True
         if to_confirm:
             # Niet verder laten denken: de eigenaar beslist eerst.
             pending_actions[msg.chat_id] = {"acties": to_confirm, "tot": time.monotonic() + 1800}
