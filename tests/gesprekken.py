@@ -1,7 +1,7 @@
 """Testset: echte gesprekken die eerder misgingen, tegen de echte Gemini, zonder iets te versturen.
 
 Draai op de MSI (leest de echte instellingen, dus als gebruiker assistent):
-    sudo -u assistent /opt/assistent/venv/bin/python tests/gesprekken.py [pad/naar/bot.py]
+    sudo -u assistent /opt/assistent/venv/bin/python tests/gesprekken.py [pad/naar/bot.py] [model]
 
 Per gesprek zie je welke functies de assistent kiest en wat hij antwoordt. De WhatsApp-brug en
 de bot-opdrachten worden nagedaan: er gaat niets naar WhatsApp, Telegram of je agenda.
@@ -63,6 +63,10 @@ GESPREKKEN = [
 
 
 async def main():
+    if len(sys.argv) > 2:
+        bot.GEMINI_MODEL = sys.argv[2]
+    bot.fallback_model = await bot.detect_fallback_model()   # net als de echte bot bij het opstarten
+    print(f"Model: {bot.GEMINI_MODEL}, reserve: {bot.fallback_model or 'geen'}")
     for i, (voor, tekst, verwacht) in enumerate(GESPREKKEN, 1):
         msg = bot.WebMsg()
         msg.chat_id = 999000 + i
