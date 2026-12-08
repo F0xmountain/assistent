@@ -670,7 +670,7 @@ async function autoReply(sock, m, jid, numbers) {
 
 // ---------- Spelletjes: reageren op Wordle en Krillion ----------
 // In groepen reageert de bot met een emoji (een reactie, geen bericht) op uitschieters:
-//   Wordle 1/6 -> 🤯, 2/6 -> 🔥, X/6 (niet gehaald) -> 💩
+//   Wordle 1/6 of 2/6 -> goed-emoji, 6/6 of X/6 (net of niet gehaald) -> slecht-emoji
 //   Krillion "better than 98% of today's players" -> 🔥, onder de 50% -> 💩
 // Krillion is meestal een screenshot: alleen schermafbeeldingen (lang en smal, geen camerafoto's)
 // gaan naar de bot, die met Gemini het percentage leest.
@@ -695,7 +695,7 @@ async function gameReaction(sock, m, jid) {
   let emoji = null;
   const w = text.match(/\bwordle\s+[\d.,]+\s+([1-6xX])\s*\/\s*6/i);
   if (w) {
-    emoji = w[1] === "1" || w[1] === "2" ? pickGameEmoji(GAME_GOED) : /x/i.test(w[1]) ? pickGameEmoji(GAME_SLECHT) : null;
+    emoji = w[1] === "1" || w[1] === "2" ? pickGameEmoji(GAME_GOED) : /x|6/i.test(w[1]) ? pickGameEmoji(GAME_SLECHT) : null;
   } else if (/better\s+than\s+\d{1,3}\s*%/i.test(text) || (/krillion/i.test(text) && /\d{1,3}\s*%/.test(text))) {
     // tekst zoals "BETTER THAN 87% OF TODAY'S PLAYERS" (met of zonder krillion-link)
     emoji = krillionEmoji(Number((text.match(/better\s+than\s+(\d{1,3})\s*%/i) || text.match(/(\d{1,3})\s*%/))[1]));
