@@ -855,6 +855,10 @@ function rankQuestion() {
 }
 
 function applyPending(p, rang, days) {
+  if (!p.mensen.length) {
+    pendingRank = p.kies ? { ...p, rang, tot: Date.now() + 1800_000 } : null;
+    return p.kies ? `Wie? Stuur de nummers uit de lijst, bijvoorbeeld: 1 en 2${rang ? "" : " B"}` : "Ik weet niet meer wie. Vraag het opnieuw.";
+  }
   if (rang === "WEG" && !p.weg) return `Oké, ${p.mensen.map((x) => x.naam || "+" + x.id).join(" en ")} krijgt geen toegang.`;
   for (const x of p.mensen) setRank(x.id, rang, x.naam, days);
   const wie = p.mensen.map((x) => x.naam || prettyNumber(x.id)).join(" en ");
@@ -915,9 +919,10 @@ async function accessByName(sock, rest) {
       pendingRank = { mensen, kies: leden, rang, dagen: a[4] ? Number(a[4]) : 0, weg: rang === "WEG", tot: Date.now() + 1800_000 };
       const regels = leden.map((x, i) => `${i + 1}. ${x.naam ? x.naam + " " : ""}(${x.verborgen ? "nummer verborgen" : prettyNumber(x.id)})`);
       return [
-        mensen.length ? `Gevonden: ${mensen.map((x) => x.naam).join(" en ")}.` : "",
+        mensen.length ? `Gevonden: ${mensen.map((x) => x.naam || prettyNumber(x.id)).join(" en ")}.` : "",
         `${missing.join(" en ")} ken ik nog niet bij naam. Leden van ${group.subject}:\n${regels.join("\n")}`,
-        `Welke krijgen toegang? Antwoord bijvoorbeeld: 1 en 2 B${rang ? ` (of 1 en 2, dan rang ${rankName(rang)})` : ""}. Nee = stoppen.`,
+        `Welke krijgen toegang? Antwoord bijvoorbeeld: 1 en 2 B${rang ? ` (of 1 en 2, dan rang ${rankName(rang)})` : ""}. Nee = stoppen.\n` +
+          `A = ${RANKS.A.uitleg}, B = ${RANKS.B.uitleg}, C = ${RANKS.C.uitleg}.`,
         ...(double.length ? ["Meerdere mensen passen, wees preciezer:\n" + double.join("\n")] : []),
       ].filter(Boolean).join("\n\n");
     }
@@ -939,6 +944,36 @@ async function accessByName(sock, rest) {
   return [kop, vraag, ...notes].join("\n\n");
 }
 
+// Antwoord op de ledenlijst lezen: "1 en 2 B", "1 is paul, 2 is diederick", "1. (06 ...) paul", "allebei C".
+function parsePick(text, max) {
+  let t = String(text).replace(/\+?\(?\b0?6[\d\s-]{8,}\)?|\+31[\d\s-]{9,}/g, " ");   // telefoonnummers eruit
+  let dagen = 0;
+  t = t.replace(/(\d+)\s*dag(?:en)?/i, (_, d) => { dagen = Number(d); return " "; });
+  let rang = null;
+  t = t.replace(/(?:\brang\s+|\s)([abc]|zwart)\s*[.!]?\s*$/i, (_, r) => { rang = parseRank(r); return " "; });
+  const nrs = [], labels = {};
+  if (/\b(alle(?:bei|maal)?|beide|iedereen)\b/i.test(t)) {
+    for (let i = 1; i <= max; i++) nrs.push(i);
+  } else {
+    const re = /\b(\d{1,2})\b[\s.:=)\-]*(?:is\s+|=\s*)?([\p{L}][\p{L}'-]+)?/giu;
+    let mm;
+    while ((mm = re.exec(t))) {
+      const n = Number(mm[1]);
+      if (n < 1 || n > max || nrs.includes(n)) continue;
+      nrs.push(n);
+      const w = mm[2] && !/^(en|is|de|het|rang|nummer|en|and)$/i.test(mm[2]) ? mm[2] : "";
+      if (w) labels[n] = w[0].toUpperCase() + w.slice(1);
+    }
+  }
+  if (!nrs.length) return null;
+  // Een gewone vraag met een getal erin ("trein om 2 uur") is geen keuze.
+  if (/\b(uur|om|trein|morgen|vandaag|minuten|euro|keer)\b|\d[:.]\d/i.test(t)) return null;
+  const words = t.split(/\s+/).filter((w) => /\p{L}/u.test(w)).length;
+  const labeled = nrs.every((n) => labels[n]);
+  if (words > 6 && !labeled) return null;
+  return { nrs, labels, rang, dagen };
+}
+
 async function ownerAccessCommand(sock, m) {
   const c = m.message || {};
   const card = c.contactMessage || c.contactsArrayMessage?.contacts?.[0];
@@ -954,21 +989,25 @@ async function ownerAccessCommand(sock, m) {
   if (pendingRank && pendingRank.tot < Date.now()) pendingRank = null;
   if (pendingRank) {
     const p = pendingRank;
-    const pick = p.kies && text.match(/^\s*((?:\d{1,2}|alle(?:bei|maal)?|beide)(?:\s*(?:,|en|&|\+)\s*\d{1,2})*)(?:\s+(?:rang\s+)?([a-z]+))?(?:\s+(\d+)\s*dag(?:en)?)?\s*[.!]?\s*$/i);
+    const pick = p.kies && parsePick(text, p.kies.length);
     if (pick) {
-      const all = /alle|beide/i.test(pick[1]);
-      const nrs = all ? p.kies.map((_, i) => i + 1) : (pick[1].match(/\d+/g) || []).map(Number);
-      const chosen = nrs.map((n) => p.kies[n - 1]).filter(Boolean);
-      if (!chosen.length) return `Kies een nummer van 1 tot ${p.kies.length}.`;
-      const rang = pick[2] ? parseRank(pick[2]) : p.rang;
-      if (pick[2] && !rang) return "Die rang ken ik niet. Kies A, B, C of zwart.";
-      const q = { ...p, kies: null, mensen: [...p.mensen, ...chosen], dagen: pick[3] ? Number(pick[3]) : p.dagen };
+      const chosen = pick.nrs.map((n) => ({ ...p.kies[n - 1], naam: pick.labels[n] || p.kies[n - 1].naam }));
+      for (const x of chosen) if (x.naam && !names[x.id]?.naam) { names[x.id] = { naam: x.naam, nr: x.verborgen ? "" : x.id, groepen: [], op: Date.now() }; namesDirty = true; }
+      const rang = pick.rang || p.rang;
+      const mensen = [...p.mensen.filter((x) => !chosen.some((c) => c.id === x.id)), ...chosen];
+      const q = { ...p, mensen, dagen: pick.dagen || p.dagen };
       if (!rang) {
-        pendingRank = q;
-        return `${q.mensen.map((x) => x.naam || prettyNumber(x.id)).join(" en ")}. ${rankQuestion()}`;
+        pendingRank = q;   // ledenlijst blijft geldig: "2 is diederick" mag er nog bij
+        return `Gekozen: ${mensen.map((x) => x.naam ? `${x.naam} (${prettyNumber(x.id)})` : prettyNumber(x.id)).join(" en ")}. ` +
+          `Nog iemand? Stuur het nummer uit de lijst. Anders: ${rankQuestion()}`;
       }
       pendingRank = null;
       return applyPending(q, rang, q.dagen);
+    }
+    if (/\b(opties|rangen|wat betekent|welke rang|wat zijn|uitleg)\b/i.test(text)) {
+      return `Rangen: A = ${RANKS.A.uitleg}, B = ${RANKS.B.uitleg}, C = ${RANKS.C.uitleg}, zwart = ${RANKS.ZWART.uitleg}.\n` +
+        "Ze kunnen dan de bot vragen stellen en het rooster gebruiken, nooit jouw agenda, notities of uitgaven.\n" +
+        (p.kies ? "Antwoord bijvoorbeeld: 1 en 2 B" : "Antwoord met A, B, C of zwart.");
     }
     if (p.rang && /^\s*(ja|jep|yes|ok(?:é|e|ay)?|klopt|prima|doe maar|graag)\b[\s.!]*$/i.test(text)) {
       pendingRank = null;
