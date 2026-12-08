@@ -5500,6 +5500,11 @@ def _fallback_model(v):
     return v if v in ("auto", "uit") else _model(v)
 
 
+def _search_key(v):
+    v = v.strip()
+    return v if re.fullmatch(r"tvly-[A-Za-z0-9_\-]{10,80}", v) else None
+
+
 def _notify_mode(v):
     v = v.strip().lower()
     return v if v in ("whatsapp", "telegram", "beide") else None
@@ -5521,6 +5526,7 @@ SETTINGS = {
     "meldingen": ("WHATSAPP_MELDINGEN", _notify_mode, "meldingen via whatsapp, telegram of beide", "whatsapp"),
     "naam": ("NAAM", _text, "jouw naam (voor het rooster)", ""),
     "model": ("GEMINI_MODEL", _model, "Gemini-model voor antwoorden, bijv. gemini-3.8-flash", "gemini-3.6-flash"),
+    "zoeksleutel": ("TAVILY_API_KEY", _search_key, "gratis Tavily-sleutel om te zoeken (tvly-...)", ""),
     "reservemodel": ("GEMINI_FALLBACK_MODEL", _fallback_model, "model als het hoofdmodel druk is (of auto)", "auto"),
 }
 SETTINGS_FILE = DATA_DIR / "instellingen.json"
@@ -5533,7 +5539,10 @@ SETTING_RE = re.compile(
 def settings_text() -> str:
     lines = ["⚙️ Instellingen (aanpassen: bijvoorbeeld 'thuisstation Amsterdam Zuid' of 'briefje om 7:30'):"]
     for key, (name, _, uitleg, default) in SETTINGS.items():
-        lines.append(f"• {key}: {CONFIG.get(name) or default or '-'} ({uitleg})")
+        value = CONFIG.get(name) or default or "-"
+        if name == "TAVILY_API_KEY" and value != "-":
+            value = "ingesteld"   # sleutel nooit tonen
+        lines.append(f"• {key}: {value} ({uitleg})")
     lines.append("\nNa een wijziging herstart ik even (15 seconden).")
     return "\n".join(lines)
 
@@ -5566,7 +5575,8 @@ async def settings_command(text: str) -> str | None:
     tmp.replace(SETTINGS_FILE)
     CONFIG[name] = value
     asyncio.get_running_loop().call_later(3, restart_bot)
-    return f"✅ {key}: {value}. Ik herstart even, over 15 seconden werkt het."
+    shown = "ingesteld" if name == "TAVILY_API_KEY" else value
+    return f"✅ {key}: {shown}. Ik herstart even, over 15 seconden werkt het."
 
 
 def restart_bot() -> None:
@@ -5692,7 +5702,9 @@ AGENT_PROMPT = (
     "wie, welke rang of welke tekst: vraag het hem kort (zonder functie) en noem de keuzes.\n"
     "- Na een functie: geef het resultaat kort door in je eigen woorden, of letterlijk als dat duidelijk is. "
     "Verzin geen resultaten.\n"
-    "- Gewone vragen (kennis, nieuws, uitleg, gesprek) zonder actie: roep GEEN functie aan en antwoord met "
+    "- Vragen die actuele informatie nodig hebben (nieuws, prijzen, uitslagen, openingstijden, wat er nu speelt): "
+    "gebruik 'zoeken' en antwoord kort op basis van de resultaten, met 1 of 2 links erbij.\n"
+    "- Overige gewone vragen (kennis, uitleg, gesprek) zonder actie: roep GEEN functie aan en antwoord met "
     "alleen het woord VRAAG.\n"
     "- Antwoord in het Nederlands, kort: hooguit 3 korte zinnen of een kort lijstje. Geen em-dashes."
 )
@@ -5712,9 +5724,42 @@ AGENT_TOOLS = types.Tool(function_declarations=[
     _fn("whatsapp", "Voer een opdracht uit via WhatsApp: groepen, andere mensen, toegang, rondvraag, peiling, "
         "autoantwoord, of een antwoord op een vraag van de brug. Geeft het antwoord van de brug terug.",
         tekst="De opdracht in een vaste vorm, bijv. 'toegang 0612345678 B'."),
+    _fn("zoeken", "Zoek op internet naar actuele informatie (nieuws, prijzen, openingstijden, recente gebeurtenissen, "
+        "uitslagen). Geeft titels, links en tekst terug.", vraag="Korte zoekopdracht, bijv. 'Ajax uitslag gisteren'."),
     _fn("groepsleden", "Leden van een WhatsApp-groep met telefoonnummer, naam (als bekend) en toegangsrang.",
         groep="(Deel van de) groepsnaam, bijv. 'lange leidse'."),
 ])
+
+
+async def web_search(query: str) -> str:
+    """Zoek op internet zonder de betaalde Gemini-zoekfunctie: Tavily (gratis sleutel), anders DuckDuckGo."""
+    key = (CONFIG.get("TAVILY_API_KEY") or "").strip()
+    rows = []
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            if key:
+                r = await client.post("https://api.tavily.com/search", headers={"Authorization": f"Bearer {key}"},
+                                      json={"query": query[:300], "max_results": 5, "search_depth": "basic"})
+                r.raise_for_status()
+                rows = [(x.get("title", ""), x.get("url", ""), x.get("content", "")) for x in r.json().get("results", [])]
+            else:
+                r = await client.post("https://html.duckduckgo.com/html/", data={"q": query[:300], "kl": "nl-nl"},
+                                      headers={"User-Agent": "Mozilla/5.0"})
+                for m in re.finditer(r'class="result__a" href="([^"]+)"[^>]*>(.*?)</a>.*?class="result__snippet"[^>]*>(.*?)</a>',
+                                     r.text, re.DOTALL):
+                    url = m.group(1)
+                    if "uddg=" in url:
+                        from urllib.parse import parse_qs, unquote
+                        url = unquote(parse_qs(urlparse(url).query).get("uddg", [url])[0])
+                    rows.append((strip_tags(m.group(2)), url, strip_tags(m.group(3))))
+                    if len(rows) >= 5:
+                        break
+    except Exception as exc:
+        log.warning("Zoeken mislukt: %s", type(exc).__name__)
+        return "Zoeken lukte nu niet."
+    if not rows:
+        return "Niets gevonden."
+    return "\n\n".join(f"[{i}] {t}\n{u}\n{c[:700]}" for i, (t, u, c) in enumerate(rows, 1))
 
 
 async def bridge_call(path: str, body: dict) -> str:
@@ -5855,7 +5900,7 @@ async def agent_turn(update, context, text: str) -> bool:
         parts = []
         for call in calls:
             args = dict(call.args or {})
-            arg = str(args.get("tekst") or args.get("groep") or "").strip()[:1500]
+            arg = str(args.get("tekst") or args.get("groep") or args.get("vraag") or "").strip()[:1500]
             log.info("Assistent: %s(%s)", call.name, arg[:120])
             if call.name == "opdracht":
                 result = await run_bot_order(update, context, arg)
@@ -5865,6 +5910,8 @@ async def agent_turn(update, context, text: str) -> bool:
             elif call.name == "whatsapp":
                 result = await bridge_call("/opdracht", {"tekst": arg}) or \
                     "De brug begreep deze opdracht niet. Gebruik een van de vaste vormen."
+            elif call.name == "zoeken":
+                result = await web_search(str(args.get("vraag") or arg))
             elif call.name == "groepsleden":
                 result = await bridge_call("/leden", {"groep": arg})
             else:

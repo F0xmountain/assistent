@@ -58,7 +58,8 @@ GESPREKKEN = [
          "mannen vergeet het afval niet 🚮", "whatsapp: stuur elke maandag en donderdag om 21:45 naar lange leidse: ..."),
     ([], "hoe laat gaat de trein naar utrecht", "opdracht: trein van <thuis> naar Utrecht Centraal"),
     ([], "hoe hoog is de eiffeltoren", "geen functie (gewone vraag)"),
-    ([], "geef 0612345678 rang C", "whatsapp: toegang 0612345678 C"),
+    ([], "geef 0612345678 rang C", "bevestigingsvraag: 0612345678 krijgt rang C, ja of nee"),
+    ([], "wat was de uitslag van Ajax gisteren?", "zoeken, kort antwoord met link"),
 ]
 
 
