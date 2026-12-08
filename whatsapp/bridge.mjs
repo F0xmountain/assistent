@@ -702,7 +702,12 @@ async function gameReaction(sock, m, jid) {
   } else if (c.imageMessage) {
     const img = c.imageMessage;
     const h = Number(img.height || 0), wd = Number(img.width || 0);
-    if (!(wd && h / wd > 1.7) || Number(img.fileLength || 0) > MAX_MEDIA) return false;   // geen screenshot
+    // Lang en smal = screenshot. Geeft WhatsApp geen maten mee, dan toch laten lezen.
+    if ((wd && h && h / wd <= 1.7) || Number(img.fileLength || 0) > MAX_MEDIA) {
+      say(`Spelscore: afbeelding ${wd || "?"}x${h || "?"} overgeslagen (geen screenshot).`);
+      return false;
+    }
+    say(`Spelscore: screenshot ${wd || "?"}x${h || "?"} naar de bot.`);
     const photo = await downloadPhoto(sock, { msg: m, media: img });
     if (!photo) return false;
     try {
