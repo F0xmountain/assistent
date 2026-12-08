@@ -40,7 +40,17 @@ async def nep_opdracht(update, context, order):
     return f"(nagedaan) {order}"
 
 
+echt_zoeken = bot.web_search
+
+
+async def zoeken_log(vraag):
+    uit = await echt_zoeken(vraag)
+    gedaan.append(f"zoeken '{vraag}': {uit[:150]!r}")
+    return uit
+
+
 bot.bridge_call = nep_brug
+bot.web_search = zoeken_log
 bot.run_bot_order = nep_opdracht
 
 # (vooraf in het gesprek, nieuw bericht, wat we verwachten)
