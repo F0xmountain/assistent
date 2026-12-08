@@ -467,6 +467,8 @@ async function setHouseGroup(jid, on) {
 //   "toegang 0612345678 B"         -> rang geven (A, B, C of zwart)
 //   "toegang 0612345678 B 7 dagen" -> tijdelijk
 //   "toegang 0612345678 weg"       -> rang weghalen
+//   "toegang Paul, Diederick uit Lange Leidse B" -> namen opzoeken in de groep, bot vraagt bevestiging
+//   Of gewoon: "kan je Paul en Diederick uit de lange leidse groep toegang geven?" (via de slimme verdeler)
 //   Een contact delen met de bot   -> bot vraagt welke rang
 //   Onbekende stuurt een appje     -> krijgt geen antwoord; staat in je volgende ochtendbriefje
 // Gasten (A/B/C) kunnen het rooster en algemene vragen stellen, nooit jouw eigen gegevens.
@@ -481,7 +483,7 @@ const RANKS = {
 RANKS.B.uitleg = `max ${RANKS.B.max} per dag`;
 RANKS.C.uitleg = `max ${RANKS.C.max} per dag`;
 let access = loadAccess();
-let pendingRank = null;   // {id, naam, tot}: wacht op jouw antwoord A/B/C/zwart (30 minuten)
+let pendingRank = null;   // {mensen: [{id, naam}], rang, dagen, tot}: wacht op jouw antwoord (30 minuten)
 
 function loadAccess() {
   try {
@@ -541,7 +543,7 @@ function accessList() {
   return "🔐 Toegang\n" + (rows.length ? rows.join("\n") : "Nog niemand.") + "\n\n" +
     (waiting.length ? "Nieuwe afzenders (nog geen rang):\n" + waiting.join("\n") + "\n\n" : "") +
     `A = ${RANKS.A.uitleg}, B = ${RANKS.B.uitleg}, C = ${RANKS.C.uitleg}, zwart = ${RANKS.ZWART.uitleg}.\n` +
-    "Toevoegen: toegang 0612345678 B (of deel een contact met mij).";
+    "Toevoegen: toegang 0612345678 B, toegang Paul uit Lange Leidse B, of deel een contact met mij.";
 }
 
 // Onbekenden bewaren voor het ochtendbriefje (de bot leest en leegt dit bestand).
@@ -715,41 +717,206 @@ async function gameReaction(sock, m, jid) {
   return true;
 }
 
-function ownerAccessCommand(m) {
+// ---------- Namen onthouden (voor "geef Paul uit de groep toegang") ----------
+// WhatsApp geeft bij groepsleden alleen nummers. De bot onthoudt daarom de naam die iemand
+// zelf in WhatsApp heeft ingesteld, zodra die iets in een groep zet. Alleen naam + nummer, geen berichten.
+const NAMES_FILE = "/opt/assistent/data/whatsapp-namen.json";
+let names = {};   // id (nummer of lid) -> {naam, nr (telefoonnummer als bekend), groepen: [jid], op}
+try { names = JSON.parse(fs.readFileSync(NAMES_FILE, "utf8")); } catch {}
+let namesDirty = false;
+setInterval(() => {
+  if (!namesDirty) return;
+  namesDirty = false;
+  const rows = Object.entries(names).sort((a, b) => (b[1].op || 0) - (a[1].op || 0)).slice(0, 3000);
+  names = Object.fromEntries(rows);
+  try { fs.writeFileSync(NAMES_FILE, JSON.stringify(names)); } catch (e) { say(`Namen opslaan mislukt: ${e.message}`); }
+}, 60_000);
+
+function rememberName(m, jid) {
+  const naam = String(m.pushName || "").trim().slice(0, 60);
+  if (!naam || m.key.fromMe) return;
+  const k = m.key;
+  const lid = [k.participant, k.participantAlt, k.remoteJid, k.remoteJidAlt].find((j) => j?.endsWith("@lid"));
+  const pn = [k.participantAlt, k.participant, k.remoteJidAlt, k.remoteJid].find((j) => j?.endsWith("@s.whatsapp.net"));
+  const nr = pn ? digits(jidId(pn)) : "";
+  const id = nr || digits(jidId(lid));
+  if (!id) return;
+  const old = names[id] || {};
+  const groepen = jid.endsWith("@g.us") ? [...new Set([...(old.groepen || []), jid])].slice(-20) : old.groepen || [];
+  if (old.naam === naam && old.nr === nr && groepen.length === (old.groepen || []).length && Date.now() - (old.op || 0) < 86400_000) return;
+  names[id] = { naam, nr, lid: lid ? digits(jidId(lid)) : old.lid || "", groepen, op: Date.now() };
+  namesDirty = true;
+}
+
+function squash(t) {
+  return String(t || "").toLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9 ]+/g, " ").trim();
+}
+
+// Lijkt "diederick" op "Diederik"? Volledige naam, een woord eruit, begin van een woord of 1 letter verschil.
+function nameMatches(want, naam) {
+  const w = squash(want), n = squash(naam);
+  if (!w || !n) return false;
+  if (n === w || n.includes(" " + w) || n.startsWith(w)) return true;
+  return n.split(" ").some((part) => part === w || (w.length >= 5 && part.length >= 5 && editDistance(part, w) <= 1));
+}
+
+function editDistance(a, b) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+  }
+  return d[a.length][b.length];
+}
+
+// Leden van een groep als ids (telefoonnummers en lid-nummers).
+async function groupMemberIds(sock, jid) {
+  const ids = new Set();
+  const meta = await sock.groupMetadata(jid);
+  for (const p of meta.participants || []) {
+    for (const x of [p.id, p.lid, p.phoneNumber]) if (x) ids.add(digits(jidId(x)));
+  }
+  return ids;
+}
+
+// Telefoonnummer bij een lid-nummer, als WhatsApp dat prijsgeeft.
+async function phoneFor(sock, entry) {
+  if (entry.nr) return entry.nr;
+  try {
+    const pn = await sock.signalRepository?.lidMapping?.getPNForLID?.(`${entry.lid}@lid`);
+    if (pn) return digits(jidId(pn));
+  } catch {}
+  return "";
+}
+
+function prettyNumber(id) {
+  return /^316\d{8}$/.test(id) ? `06 ${id.slice(3, 7)} ${id.slice(7)}` : `+${id}`;
+}
+
+function rankName(r) {
+  return r === "ZWART" ? "zwart" : r;
+}
+
+function rankQuestion() {
+  return `Welke rang? Antwoord met A, B, C, zwart of nee.\nA = ${RANKS.A.uitleg}, B = ${RANKS.B.uitleg}, C = ${RANKS.C.uitleg}.`;
+}
+
+function applyPending(p, rang, days) {
+  if (rang === "WEG" && !p.weg) return `Oké, ${p.mensen.map((x) => x.naam || "+" + x.id).join(" en ")} krijgt geen toegang.`;
+  for (const x of p.mensen) setRank(x.id, rang, x.naam, days);
+  const wie = p.mensen.map((x) => x.naam || prettyNumber(x.id)).join(" en ");
+  if (rang === "WEG") return `✅ ${wie}: toegang weggehaald.`;
+  return `✅ ${wie} ${p.mensen.length > 1 ? "hebben" : "heeft"} nu rang ${rankName(rang)}${days ? ` voor ${days} dagen` : ""}.`;
+}
+
+// "toegang Paul, Diederick uit LangeLeidseClosers rang B"   (zo schrijft de slimme verdeler het)
+// "toegang Paul uit lange leidse"                           (dan vraagt de bot de rang)
+async function accessByName(sock, rest) {
+  const a = rest.match(/^(?:voor\s+)?(.+?)(?:\s+(?:uit|in)\s+(?:de\s+)?(?:groep\s+)?(.+?))?(?:\s+(?:rang|als|met\s+rang)\s+(\S+))?(?:\s+(\d+)\s*dag(?:en)?)?\s*[.!?]?$/i);
+  if (!a) return null;
+  const rangWord = (a[3] || "").replace(/[.!?]$/, "");
+  const rang = rangWord && rangWord !== "?" ? parseRank(rangWord) : null;
+  if (rangWord && rangWord !== "?" && !rang) return "Die rang ken ik niet. Kies A, B, C, zwart of weg.";
+  const wanted = a[1].split(/\s*(?:,|\ben\b|&|\+)\s*/i).map((x) => x.trim()).filter(Boolean).slice(0, 10);
+  if (!wanted.length) return null;
+
+  // Welke groep(en)? Genoemd: alleen die. Anders: overal waar de bot de naam zag.
+  let group = null, members = null;
+  if (a[2]) {
+    let found;
+    try { found = await findGroup(sock, a[2]); } catch (e) { return `Kon de groepen niet ophalen (${e.message}).`; }
+    if (!found.length) return `Ik vind geen groep "${a[2]}". Zit de bot erin?`;
+    if (found.length > 1) return `Meerdere groepen passen: ${found.map((g) => g.subject).join(", ")}. Wees iets preciezer.`;
+    group = found[0];
+    try { members = await groupMemberIds(sock, group.id); } catch { members = null; }
+  }
+
+  const mensen = [], missing = [], double = [];
+  for (const w of wanted) {
+    if (/^[+\d][\d\s-]{7,}$/.test(w)) {
+      mensen.push({ id: normalizeNumber(w), naam: "" });
+      continue;
+    }
+    let hits = Object.entries(names).filter(([id, e]) => nameMatches(w, e.naam) &&
+      (!group || (e.groepen || []).includes(group.id) || members?.has(id) || (e.lid && members?.has(e.lid))));
+    // Ook iemand met al een rang mag (rang wijzigen).
+    for (const [id, x] of Object.entries(access)) {
+      if (x.naam && nameMatches(w, x.naam) && !hits.some(([hid, e]) => hid === id || e.nr === id)) hits.push([id, { naam: x.naam, nr: id }]);
+    }
+    if (!hits.length) { missing.push(w); continue; }
+    // Precies dezelfde naam wint van "lijkt erop".
+    const exact = hits.filter(([, e]) => squash(e.naam).split(" ").includes(squash(w)) || squash(e.naam) === squash(w));
+    if (exact.length) hits = exact;
+    if (hits.length > 1) { double.push(`${w}: ${hits.map(([id, e]) => `${e.naam} (${prettyNumber(e.nr || id)})`).join(", ")}`); continue; }
+    const [id, e] = hits[0];
+    const nr = await phoneFor(sock, { nr: e.nr, lid: e.lid || (e.nr ? "" : id) });
+    mensen.push({ id: nr || id, naam: e.naam, verborgen: !nr });
+  }
+
+  const waar = group ? ` in ${group.subject}` : "";
+  const notes = [];
+  if (missing.length) {
+    notes.push(`${missing.join(" en ")} ken ik nog niet${waar}. Ik leer namen zodra iemand iets in een groep zet. ` +
+      "Of stuur hun contact hierheen.");
+  }
+  if (double.length) notes.push("Meerdere mensen passen, wees preciezer (of gebruik het nummer):\n" + double.join("\n"));
+  if (!mensen.length) return notes.join("\n\n");
+
+  const lijst = mensen.map((x) => `• ${x.naam || "?"} (${x.verborgen ? "nummer verborgen door WhatsApp" : prettyNumber(x.id)})`).join("\n");
+  pendingRank = { mensen, rang, dagen: a[4] ? Number(a[4]) : 0, weg: rang === "WEG", tot: Date.now() + 1800_000 };
+  const kop = `Gevonden${waar}:\n${lijst}`;
+  const vraag = rang
+    ? `${rang === "WEG" ? "Toegang weghalen" : `Rang ${rankName(rang)} geven`}${pendingRank.dagen ? ` voor ${pendingRank.dagen} dagen` : ""}? Antwoord ja of nee.`
+    : rankQuestion();
+  return [kop, vraag, ...notes].join("\n\n");
+}
+
+async function ownerAccessCommand(sock, m) {
   const c = m.message || {};
   const card = c.contactMessage || c.contactsArrayMessage?.contacts?.[0];
   if (card?.vcard) {
     const num = (card.vcard.match(/waid=(\d+)/) || card.vcard.match(/TEL[^:]*:([+\d\s-]+)/) || [])[1];
     if (!num) return "Ik zie geen telefoonnummer in dat contact.";
-    pendingRank = { id: normalizeNumber(num), naam: card.displayName || "", tot: Date.now() + 1800_000 };
-    return `Welke rang krijgt ${pendingRank.naam || "+" + pendingRank.id}? Antwoord met A, B, C, zwart of nee.\n` +
+    pendingRank = { mensen: [{ id: normalizeNumber(num), naam: card.displayName || "" }], rang: null, dagen: 0,
+      tot: Date.now() + 1800_000 };
+    return `Welke rang krijgt ${card.displayName || "+" + normalizeNumber(num)}? Antwoord met A, B, C, zwart of nee.\n` +
       `A = ${RANKS.A.uitleg}, B = ${RANKS.B.uitleg}, C = ${RANKS.C.uitleg}.`;
   }
   const text = messageText(m);
   if (pendingRank && pendingRank.tot < Date.now()) pendingRank = null;
   if (pendingRank) {
-    const r = text.match(/^\s*([a-z]+)(?:\s+(\d+)\s*dag(?:en)?)?\s*[.!]?\s*$/i);
+    const p = pendingRank;
+    if (p.rang && /^\s*(ja|jep|yes|ok(?:é|e|ay)?|klopt|prima|doe maar|graag)\b[\s.!]*$/i.test(text)) {
+      pendingRank = null;
+      return applyPending(p, p.rang, p.dagen);
+    }
+    if (/^\s*(nee|nope|no|stop|laat maar|toch niet)\b[\s.!]*$/i.test(text)) {
+      pendingRank = null;
+      return "Oké, niets veranderd.";
+    }
+    const r = text.match(/^\s*(?:rang\s+)?([a-z]+)(?:\s+(\d+)\s*dag(?:en)?)?\s*[.!]?\s*$/i);
     const rang = r && parseRank(r[1]);
     if (rang) {
-      const p = pendingRank;
       pendingRank = null;
-      if (rang === "WEG") return `Oké, ${p.naam || "+" + p.id} krijgt geen toegang.`;
-      setRank(p.id, rang, p.naam, r[2] ? Number(r[2]) : 0);
-      return `✅ ${p.naam || "+" + p.id} heeft nu rang ${rang === "ZWART" ? "zwart" : rang}` +
-        (r[2] ? ` voor ${r[2]} dagen.` : ".");
+      return applyPending(p, rang, r[2] ? Number(r[2]) : p.dagen);
     }
   }
   const t = text.match(/^\s*toegang\b\s*(.*)$/i);
   if (!t) return null;
   const rest = t[1].trim();
   if (!rest) return accessList();
-  const a = rest.match(/^([+\d][\d\s-]{6,})\s+([a-z]+)(?:\s+(\d+)\s*dag(?:en)?)?\s*$/i);
+  const a = rest.match(/^([+\d][\d\s-]{6,})\s+(?:rang\s+)?([a-z]+)(?:\s+(\d+)\s*dag(?:en)?)?\s*$/i);
   const rang = a && parseRank(a[2]);
-  if (!rang) return "Gebruik: toegang 0612345678 B (A, B, C, zwart of weg). Of alleen: toegang";
-  const id = normalizeNumber(a[1]);
-  setRank(id, rang, "", a[3] ? Number(a[3]) : 0);
-  return rang === "WEG" ? `+${id} heeft geen rang meer.` :
-    `✅ +${id} heeft nu rang ${rang === "ZWART" ? "zwart" : rang}${a[3] ? ` voor ${a[3]} dagen` : ""}.`;
+  if (rang) {
+    const id = normalizeNumber(a[1]);
+    setRank(id, rang, access[id]?.naam || names[id]?.naam || "", a[3] ? Number(a[3]) : 0);
+    return rang === "WEG" ? `+${id} heeft geen rang meer.` :
+      `✅ +${id} heeft nu rang ${rankName(rang)}${a[3] ? ` voor ${a[3]} dagen` : ""}.`;
+  }
+  return (await accessByName(sock, rest)) ||
+    "Gebruik: toegang 0612345678 B (A, B, C, zwart of weg), of: toegang Paul uit Lange Leidse B. Alles zien: toegang";
 }
 
 // ---------- Vanuit je privéchat iets in een groep zetten ----------
@@ -1225,6 +1392,7 @@ async function handle(sock, m) {
   // Automatische antwoorden (jouw regels). Niet voor jouw eigen privéberichten (daar stel je ze in)
   // en niet voor geblokkeerde afzenders.
   if (isGroup) roundCollect(m, jid, numbers);   // loopt er een rondvraag in deze groep, dan telt elk bericht mee
+  if (isGroup) rememberName(m, jid);   // naam + nummer, voor "geef Paul uit de groep toegang"
   if (isGroup && !m.key.fromMe) {
     gameReaction(sock, m, jid).catch((e) => say(`Spelreactie mislukt: ${e.message}`));   // op de achtergrond
   }
@@ -1276,7 +1444,7 @@ async function handle(sock, m) {
   // Jouw eigen beheerberichten (toegang, contact delen, naar groep sturen) handelt de brug zelf af.
   if (!isGroup) {
     const reply = ownerAutoCommand(m) || (await ownerPlanCommand(sock, m)) || (await ownerGroupCommand(sock, m))
-      || (await ownerNaturalGroupCommand(sock, m)) || ownerAccessCommand(m);
+      || (await ownerNaturalGroupCommand(sock, m)) || (await ownerAccessCommand(sock, m));
     if (reply) {
       await sock.sendMessage(jid, { text: reply });
       return;
@@ -1331,7 +1499,8 @@ async function handle(sock, m) {
   if (out.opnieuw && !isGroup) {
     // De slimme verdeler in de bot heeft je zin omgezet naar een vaste opdracht voor groepen of personen.
     const fake = { ...m, message: { conversation: out.opnieuw } };
-    const r = ownerAutoCommand(fake) || (await ownerPlanCommand(sock, fake)) || (await ownerGroupCommand(sock, fake))
+    const r = /^toegang\b/i.test(out.opnieuw) ? await ownerAccessCommand(sock, fake)
+      : ownerAutoCommand(fake) || (await ownerPlanCommand(sock, fake)) || (await ownerGroupCommand(sock, fake))
       || (await ownerNaturalGroupCommand(sock, fake));
     out.texts.unshift(r || `Dat lukte niet (ik las: "${out.opnieuw}"). Probeer het iets anders te zeggen.`);
   }
