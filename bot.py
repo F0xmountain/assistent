@@ -5527,6 +5527,9 @@ ROUTER_PROMPT = (
     "'vraag in <groep>: <vraag>' of 'vraag in <groep> tot HH:MM: <vraag>'.\n"
     "- peiling: 'poll in <groep>: <vraag>? <optie>, <optie>'.\n"
     "- autoantwoord: 'als <naam of iedereen> stuurt \"<tekst>\" antwoord \"<antwoord>\"'.\n"
+    "- toegang: iemand toegang tot de bot geven of afnemen (rangen A, B, C, zwart, of weg = afnemen): "
+    "'toegang <naam>, <naam> uit <groep> rang <A/B/C/zwart/weg/?>'. Laat ' uit <groep>' weg als er geen groep "
+    "genoemd is. Een telefoonnummer mag in plaats van een naam. Geen rang genoemd: 'rang ?'.\n"
     "- herinnering: herinnering voor de eigenaar zelf: 'herinner me <wanneer> <wat>'.\n"
     "- agenda: afspraak in zijn agenda zetten: 'zet <wanneer> <wat> in mijn agenda'.\n"
     "- lijst: 'zet <dingen> op de boodschappenlijst' of 'zet <taak> op de takenlijst'.\n"
@@ -5536,7 +5539,8 @@ ROUTER_PROMPT = (
     "- vraag: al het andere (gewone vraag, nieuws, uitleg, gesprek). Opdracht: \"\".\n"
     "Twijfel je, kies 'vraag'. Verzin geen namen, tijden of teksten die er niet staan."
 )
-ROUTER_BRIDGE = {"groepsbericht", "persoonsbericht", "persoonherinnering", "rondvraag", "peiling", "autoantwoord"}
+ROUTER_BRIDGE = {"groepsbericht", "persoonsbericht", "persoonherinnering", "rondvraag", "peiling", "autoantwoord",
+                 "toegang"}
 ROUTER_SKIP = re.compile(r"^\s*(\S+\s*){1,2}\??\s*$")   # één of twee woorden: geen opdracht
 
 
