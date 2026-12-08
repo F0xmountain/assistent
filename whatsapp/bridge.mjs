@@ -1078,9 +1078,11 @@ async function ownerAccessCommand(sock, m) {
   const rang = a && parseRank(a[2]);
   if (rang) {
     const id = normalizeNumber(a[1]);
-    setRank(id, rang, access[id]?.naam || names[id]?.naam || "", a[3] ? Number(a[3]) : 0);
-    return rang === "WEG" ? `+${id} heeft geen rang meer.` :
-      `✅ +${id} heeft nu rang ${rankName(rang)}${a[3] ? ` voor ${a[3]} dagen` : ""}.`;
+    const naam = access[id]?.naam || names[id]?.naam || "";
+    setRank(id, rang, naam, a[3] ? Number(a[3]) : 0);
+    const wie = naam ? `${naam} (${prettyNumber(id)})` : prettyNumber(id);
+    return rang === "WEG" ? `${wie} heeft geen rang meer.` :
+      `✅ ${wie} heeft nu rang ${rankName(rang)}${a[3] ? ` voor ${a[3]} dagen` : ""}.`;
   }
   return (await accessByName(sock, rest)) ||
     "Gebruik: toegang 0612345678 B (A, B, C, zwart of weg), of: toegang Paul uit Lange Leidse B. Alles zien: toegang";
