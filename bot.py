@@ -5495,6 +5495,11 @@ def _model(v):
     return v if re.fullmatch(r"gemini-[a-z0-9.\-]{2,40}", v) else None
 
 
+def _fallback_model(v):
+    v = v.strip().lower()
+    return v if v in ("auto", "uit") else _model(v)
+
+
 def _notify_mode(v):
     v = v.strip().lower()
     return v if v in ("whatsapp", "telegram", "beide") else None
@@ -5516,6 +5521,7 @@ SETTINGS = {
     "meldingen": ("WHATSAPP_MELDINGEN", _notify_mode, "meldingen via whatsapp, telegram of beide", "whatsapp"),
     "naam": ("NAAM", _text, "jouw naam (voor het rooster)", ""),
     "model": ("GEMINI_MODEL", _model, "Gemini-model voor antwoorden, bijv. gemini-3.8-flash", "gemini-3.6-flash"),
+    "reservemodel": ("GEMINI_FALLBACK_MODEL", _fallback_model, "model als het hoofdmodel druk is (of auto)", "auto"),
 }
 SETTINGS_FILE = DATA_DIR / "instellingen.json"
 SETTING_RE = re.compile(
