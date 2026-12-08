@@ -5502,7 +5502,8 @@ def _fallback_model(v):
 
 def _search_key(v):
     v = v.strip()
-    return v if re.fullmatch(r"tvly-[A-Za-z0-9_\-]{10,80}", v) else None
+    v = v.strip().strip("`'\"<>()[]")
+    return v if re.fullmatch(r"tvly-[^\s]{10,200}", v) else None
 
 
 def _notify_mode(v):
@@ -5551,6 +5552,8 @@ async def settings_command(text: str) -> str | None:
     """Antwoord op 'instellingen' of een wijziging, of None als het daar niet over gaat."""
     if re.fullmatch(r"\s*(instellingen|settings|config)\s*\??\s*", text, re.IGNORECASE):
         return settings_text()
+    if re.fullmatch(r"\s*tvly-\S{10,200}\s*", text):
+        text = "zoeksleutel " + text.strip()   # losse Tavily-sleutel geplakt
     m = SETTING_RE.match(text)
     if not m:
         return None
