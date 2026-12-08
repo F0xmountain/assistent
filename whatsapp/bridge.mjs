@@ -1524,6 +1524,11 @@ async function handle(sock, m) {
   }
 
   // Jouw eigen beheerberichten (toegang, contact delen, naar groep sturen) handelt de brug zelf af.
+  if (!isGroup && /\bwordle\s+[\d.,]+\s+[1-6x]\s*\/\s*6|better\s+than\s+\d{1,3}\s*%/i.test(messageText(m))) {
+    // Spelscore in je privéchat: alleen een emoji-reactie, geen tekstbericht.
+    if (!(await gameReaction(sock, m, jid))) await sock.sendMessage(jid, { react: { text: "👍", key: m.key } });
+    return;
+  }
   if (!isGroup) {
     const reply = ownerAutoCommand(m) || (await ownerPlanCommand(sock, m)) || (await ownerGroupCommand(sock, m))
       || (await ownerNaturalGroupCommand(sock, m)) || (await ownerAccessCommand(sock, m));
