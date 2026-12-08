@@ -5896,13 +5896,32 @@ def rank_targets(orders: list) -> list:
     return doelen
 
 
-def parse_ranks(text: str, count: int):
-    """'B', 'B B', 'allebei B', 'B en C' -> lijst rangen voor count mensen, of None."""
-    text = NO_PREFIX_RE.sub("", text, count=1)
-    if not RANK_REPLY_RE.match(text):
+RANK_FILLER = {"en", "rang", "allebei", "beide", "beiden", "allemaal", "geef", "doe", "maar", "graag", "ze", "allen"}
+
+
+def rank_letters(text: str):
+    """Is dit bericht alleen een rang-antwoord? 'B', 'b b', 'bb', 'b enB', 'allebei B', 'B en C', 'nee B B'.
+    Geeft de rangen terug (['B', 'B']), of None als er meer in staat."""
+    text = NO_PREFIX_RE.sub("", text, count=1).lower()
+    if len(text) > 40:
         return None
-    ranks = [r.upper() if len(r) == 1 else r.lower()
-             for r in re.findall(r"\b(a|b|c|zwart)\b", re.sub(r"\brang\b", "", text, flags=re.IGNORECASE), re.IGNORECASE)]
+    ranks = []
+    for tok in re.findall(r"[a-z]+", re.sub(r"[^a-z\s]", " ", text.replace("zwart", " z "))):
+        if tok in RANK_FILLER:
+            continue
+        if tok.startswith("en") and len(tok) > 2:
+            tok = tok[2:]
+        if not re.fullmatch(r"[abcz]+", tok) or len(tok) > 6:
+            return None
+        ranks += ["zwart" if ch == "z" else ch.upper() for ch in tok]
+    return ranks or None
+
+
+def parse_ranks(text: str, count: int):
+    """'B', 'B B', 'bb', 'allebei B', 'B en C' -> lijst rangen voor count mensen, of None."""
+    ranks = rank_letters(text)
+    if not ranks:
+        return None
     if len(set(ranks)) == 1:
         ranks = [ranks[0]] * count
     return ranks if len(ranks) == count else None
@@ -5982,10 +6001,9 @@ async def agent_turn(update, context, text: str) -> bool:
         remember(msg.chat_id, text, msg_answer)
         return True
     used, to_confirm, ask_rank = [], [], []
-    owner_named_rank = bool(OWNER_RANK_RE.search(text) or RANK_REPLY_RE.match(NO_PREFIX_RE.sub("", text, count=1)))
+    owner_named_rank = bool(OWNER_RANK_RE.search(text) or rank_letters(text))
     # Alleen een rang als antwoord ("b en b") op een vraag van de assistent: die rang is al gekozen, niet nog eens vragen.
-    owner_rank_reply = {r.lower() for r in re.findall(r"\b(a|b|c|zwart)\b", text, re.IGNORECASE)} \
-        if RANK_REPLY_RE.match(NO_PREFIX_RE.sub("", text, count=1)) else set()
+    owner_rank_reply = {r.lower() for r in (rank_letters(text) or [])}
     for _ in range(5):
         response = await agent_generate(contents, config)
         calls = response.function_calls or []
