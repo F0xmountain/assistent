@@ -357,7 +357,22 @@ async function start() {
     }
   });
 
+  // Namen leren uit gedeelde geschiedenis, bijgeladen berichten en contacten (alleen naam + nummer).
+  sock.ev.on("messaging-history.set", ({ messages, contacts }) => {
+    for (const m of messages || []) {
+      const jid = m.key?.remoteJid || "";
+      if (jid.endsWith("@g.us")) rememberName(m, jid);
+    }
+    for (const c of contacts || []) rememberContact(c);
+  });
+  sock.ev.on("contacts.upsert", (list) => { for (const c of list || []) rememberContact(c); });
+  sock.ev.on("contacts.update", (list) => { for (const c of list || []) rememberContact(c); });
+
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
+    for (const m of type === "notify" ? [] : messages) {
+      const jid = m.key?.remoteJid || "";
+      if (jid.endsWith("@g.us")) rememberName(m, jid);
+    }
     if (type !== "notify") return;
     for (const m of messages) {
       try {
@@ -750,6 +765,19 @@ function rememberName(m, jid) {
   const groepen = jid.endsWith("@g.us") ? [...new Set([...(old.groepen || []), jid])].slice(-20) : old.groepen || [];
   if (old.naam === naam && old.nr === nr && groepen.length === (old.groepen || []).length && Date.now() - (old.op || 0) < 86400_000) return;
   names[id] = { naam, nr, lid: lid ? digits(jidId(lid)) : old.lid || "", groepen, op: Date.now() };
+  namesDirty = true;
+}
+
+// Contact uit WhatsApp (eigen naam of de naam die iemand zelf instelde). Overschrijft geen naam uit een groep.
+function rememberContact(c) {
+  const naam = String(c?.notify || c?.name || c?.verifiedName || "").trim().slice(0, 60);
+  if (!naam) return;
+  const pnJid = [c.phoneNumber, c.id, c.jid].find((x) => typeof x === "string" && x.endsWith("@s.whatsapp.net"));
+  const lidJid = [c.lid, c.id].find((x) => typeof x === "string" && x.endsWith("@lid"));
+  const nr = pnJid ? digits(jidId(pnJid)) : "";
+  const id = nr || (lidJid ? digits(jidId(lidJid)) : "");
+  if (!id || names[id]?.naam) return;
+  names[id] = { naam, nr, lid: lidJid ? digits(jidId(lidJid)) : "", groepen: [], op: Date.now() };
   namesDirty = true;
 }
 
@@ -1496,6 +1524,11 @@ async function handle(sock, m) {
   }
 
   // Jouw eigen beheerberichten (toegang, contact delen, naar groep sturen) handelt de brug zelf af.
+  if (!isGroup && /\bwordle\s+[\d.,]+\s+[1-6x]\s*\/\s*6|better\s+than\s+\d{1,3}\s*%/i.test(messageText(m))) {
+    // Spelscore in je privéchat: alleen een emoji-reactie, geen tekstbericht.
+    if (!(await gameReaction(sock, m, jid))) await sock.sendMessage(jid, { react: { text: "👍", key: m.key } });
+    return;
+  }
   if (!isGroup) {
     const reply = ownerAutoCommand(m) || (await ownerPlanCommand(sock, m)) || (await ownerGroupCommand(sock, m))
       || (await ownerNaturalGroupCommand(sock, m)) || (await ownerAccessCommand(sock, m));
