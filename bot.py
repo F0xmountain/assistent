@@ -5671,13 +5671,17 @@ AGENT_PROMPT = (
     "- rondvraag: 'vraag in <groep> tot HH:MM: <vraag>'. Peiling: 'poll in <groep>: <vraag>? <optie>, <optie>'.\n"
     "- autoantwoord: 'als <naam of iedereen> stuurt \"<tekst>\" antwoord \"<antwoord>\"'. Zien: 'autoantwoorden'.\n"
     "- toegang tot de bot: 'toegang' (lijst), 'toegang 0612345678 B', 'toegang 0612345678 weg', "
-    "'toegang <naam>, <naam> uit <groep> rang <A/B/C/zwart/?>'. Rangen: A = onbeperkt, B = 5 vragen per dag, "
+    "'toegang <naam>, <naam> uit <groep> rang ?' (de brug vraagt dan zelf wie en welke rang). Rangen: A = onbeperkt, B = 5 vragen per dag, "
     "C = 2 per dag, zwart = genegeerd. Mensen met toegang kunnen de bot vragen stellen en het rooster gebruiken, "
     "nooit de agenda, notities of uitgaven van de eigenaar.\n"
     "- antwoord op een vraag die de brug net stelde (zie het gesprek), bijv. '1 en 2 B', 'ja', 'nee', 'C'.\n\n"
     "Regels:\n"
     "- Wil hij mensen uit een groep iets geven of sturen en weet je hun nummer niet zeker: roep eerst "
-    "'groepsleden' aan. Koppel namen aan nummers alleen als dat zeker is (naam bekend of door hem genoemd).\n"
+    "'groepsleden' aan. Koppel namen aan nummers alleen als dat zeker is (naam staat erbij of hij noemde het). "
+    "Staat er 'naam onbekend': vraag hem welk nummer van wie is.\n"
+    "- Kies nooit zelf een rang: noemde hij geen rang, vraag het (A, B, C of zwart).\n"
+    "- Acties naar anderen (toegang, berichten, herinneringen voor anderen, peilingen) legt de bot hem eerst "
+    "ter bevestiging voor; dat gaat vanzelf, jij roept gewoon de functie aan.\n"
     "- Toegang geven of een bericht naar een ander sturen: alleen als hij dat duidelijk vroeg. Twijfel je over "
     "wie, welke rang of welke tekst: vraag het hem kort (zonder functie) en noem de keuzes.\n"
     "- Na een functie: geef het resultaat kort door in je eigen woorden, of letterlijk als dat duidelijk is. "
@@ -5776,6 +5780,42 @@ async def agent_generate(contents, config):
     raise last
 
 
+# Acties naar anderen of rechten: eerst bevestigen ("ja"), dan pas uitvoeren.
+CONFIRM_RE = re.compile(r"^\s*(toegang\s+\S.*\b(a|b|c|zwart|weg)\s*$|stuur\b|zeg\b|herinner\s+(?!me\b|mij\b)|"
+                        r"vraag\s+(in|aan)\b|poll\b|peiling\b|als\s)", re.IGNORECASE)
+YES_RE = re.compile(r"^\s*(ja|jep|jawel|yes|ok(?:é|e|ay)?|klopt|prima|doe maar|graag|top|akkoord|goed)\b[\s.!👍]*$", re.IGNORECASE)
+NO_RE = re.compile(r"^\s*(nee|nope|no|stop|laat maar|toch niet|annuleer)\b[\s.!]*$", re.IGNORECASE)
+pending_actions: dict = {}   # chat_id -> {"acties": [opdracht], "tot": tijdstip}
+
+
+def describe_order(order: str) -> str:
+    """Opdracht leesbaar voor de bevestigingsvraag."""
+    m = re.match(r"^\s*toegang\s+(.+?)\s+(?:rang\s+)?(a|b|c|zwart|weg)\s*$", order, re.IGNORECASE)
+    if m:
+        uitleg = {"a": "onbeperkt", "b": "5 per dag", "c": "2 per dag", "zwart": "genegeerd", "weg": "toegang weg"}
+        return f"{m.group(1)} krijgt rang {m.group(2).upper() if len(m.group(2)) == 1 else m.group(2)} ({uitleg[m.group(2).lower()]})"
+    return order
+
+
+async def confirm_pending(msg, text: str):
+    """Antwoord op een bevestigingsvraag. Geeft het antwoord terug, of None als het geen ja/nee was."""
+    p = pending_actions.get(msg.chat_id)
+    if not p or p["tot"] < time.monotonic():
+        pending_actions.pop(msg.chat_id, None)
+        return None
+    if NO_RE.match(text):
+        pending_actions.pop(msg.chat_id, None)
+        return "Oké, niets gedaan."
+    if not YES_RE.match(text):
+        pending_actions.pop(msg.chat_id, None)   # iets anders gezegd: de vraag vervalt
+        return None
+    pending_actions.pop(msg.chat_id, None)
+    results = []
+    for order in p["acties"]:
+        results.append(await bridge_call("/opdracht", {"tekst": order}) or f"Dat lukte niet: {order}")
+    return "\n".join(results)
+
+
 async def agent_turn(update, context, text: str) -> bool:
     """True als de assistent het bericht afhandelde; False = gewone vraag, ga door met de normale route."""
     msg = update.effective_message
@@ -5788,7 +5828,12 @@ async def agent_turn(update, context, text: str) -> bool:
         tools=[AGENT_TOOLS],
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
     )
-    used = []
+    msg_answer = await confirm_pending(msg, text)
+    if msg_answer is not None:
+        await msg.reply_text(msg_answer)
+        remember(msg.chat_id, text, msg_answer)
+        return True
+    used, to_confirm = [], []
     for _ in range(5):
         response = await agent_generate(contents, config)
         calls = response.function_calls or []
@@ -5808,6 +5853,9 @@ async def agent_turn(update, context, text: str) -> bool:
             log.info("Assistent: %s(%s)", call.name, arg[:120])
             if call.name == "opdracht":
                 result = await run_bot_order(update, context, arg)
+            elif call.name == "whatsapp" and CONFIRM_RE.match(arg):
+                to_confirm.append(arg)
+                result = "Klaargezet; de bot vraagt de eigenaar om bevestiging."
             elif call.name == "whatsapp":
                 result = await bridge_call("/opdracht", {"tekst": arg}) or \
                     "De brug begreep deze opdracht niet. Gebruik een van de vaste vormen."
@@ -5818,6 +5866,19 @@ async def agent_turn(update, context, text: str) -> bool:
             used.append(result)
             parts.append(types.Part.from_function_response(name=call.name, response={"resultaat": result[:3000]}))
         contents.append(types.Content(role="user", parts=parts))
+        if to_confirm:
+            # Niet verder laten denken: de eigenaar beslist eerst.
+            pending_actions[msg.chat_id] = {"acties": to_confirm, "tot": time.monotonic() + 1800}
+            answer = "Zal ik dit doen?\n" + "\n".join(f"• {describe_order(o)}" for o in to_confirm) + "\nAntwoord ja of nee."
+            await msg.reply_text(answer)
+            remember(msg.chat_id, text, answer)
+            return True
+        if all(c.name == "opdracht" for c in calls):
+            # Antwoord van de bot zelf (trein, lijst, ...) is al kort en goed: direct doorgeven.
+            answer = "\n\n".join(used[-len(calls):])
+            await msg.reply_text(answer)
+            remember(msg.chat_id, text, answer)
+            return True
     answer = used[-1] if used else "Dat lukte niet. Probeer het iets anders te zeggen."
     await msg.reply_text(answer)
     remember(msg.chat_id, text, answer)
