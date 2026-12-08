@@ -786,6 +786,24 @@ async function groupMemberIds(sock, jid) {
   return ids;
 }
 
+// Groepsleden met telefoonnummer (zonder jou en de bot), voor als de namen nog onbekend zijn.
+async function groupMembersList(sock, jid) {
+  const meta = await sock.groupMetadata(jid);
+  const me = [jidId(sock.user?.id), jidId(sock.user?.lid)].map(digits).filter(Boolean);
+  const out = [];
+  for (const p of meta.participants || []) {
+    const ids = [p.id, p.lid, p.phoneNumber].filter(Boolean).map((x) => digits(jidId(x)));
+    if (ids.some((x) => me.includes(x) || ALLOWED.includes(x))) continue;
+    const lid = [p.id, p.lid].find((x) => x?.endsWith("@lid"));
+    const pnJid = [p.phoneNumber, p.id].find((x) => x?.endsWith("@s.whatsapp.net"));
+    const nr = pnJid ? digits(jidId(pnJid)) : await phoneFor(sock, { lid: lid ? digits(jidId(lid)) : "" });
+    const id = nr || ids[0];
+    const naam = names[id]?.naam || Object.values(names).find((e) => e.lid && ids.includes(e.lid))?.naam || access[id]?.naam || "";
+    out.push({ id, naam, verborgen: !nr });
+  }
+  return out;
+}
+
 // Telefoonnummer bij een lid-nummer, als WhatsApp dat prijsgeeft.
 async function phoneFor(sock, entry) {
   if (entry.nr) return entry.nr;
@@ -861,6 +879,21 @@ async function accessByName(sock, rest) {
   }
 
   const waar = group ? ` in ${group.subject}` : "";
+  if (missing.length && group) {
+    // Namen nog niet geleerd: laat de leden met nummer zien, jij kiest.
+    let leden = [];
+    try { leden = (await groupMembersList(sock, group.id)).filter((x) => !mensen.some((y) => y.id === x.id)); } catch {}
+    if (leden.length) {
+      pendingRank = { mensen, kies: leden, rang, dagen: a[4] ? Number(a[4]) : 0, weg: rang === "WEG", tot: Date.now() + 1800_000 };
+      const regels = leden.map((x, i) => `${i + 1}. ${x.naam ? x.naam + " " : ""}(${x.verborgen ? "nummer verborgen" : prettyNumber(x.id)})`);
+      return [
+        mensen.length ? `Gevonden: ${mensen.map((x) => x.naam).join(" en ")}.` : "",
+        `${missing.join(" en ")} ken ik nog niet bij naam. Leden van ${group.subject}:\n${regels.join("\n")}`,
+        `Welke krijgen toegang? Antwoord bijvoorbeeld: 1 en 2 B${rang ? ` (of 1 en 2, dan rang ${rankName(rang)})` : ""}. Nee = stoppen.`,
+        ...(double.length ? ["Meerdere mensen passen, wees preciezer:\n" + double.join("\n")] : []),
+      ].filter(Boolean).join("\n\n");
+    }
+  }
   const notes = [];
   if (missing.length) {
     notes.push(`${missing.join(" en ")} ken ik nog niet${waar}. Ik leer namen zodra iemand iets in een groep zet. ` +
@@ -893,6 +926,22 @@ async function ownerAccessCommand(sock, m) {
   if (pendingRank && pendingRank.tot < Date.now()) pendingRank = null;
   if (pendingRank) {
     const p = pendingRank;
+    const pick = p.kies && text.match(/^\s*((?:\d{1,2}|alle(?:bei|maal)?|beide)(?:\s*(?:,|en|&|\+)\s*\d{1,2})*)(?:\s+(?:rang\s+)?([a-z]+))?(?:\s+(\d+)\s*dag(?:en)?)?\s*[.!]?\s*$/i);
+    if (pick) {
+      const all = /alle|beide/i.test(pick[1]);
+      const nrs = all ? p.kies.map((_, i) => i + 1) : (pick[1].match(/\d+/g) || []).map(Number);
+      const chosen = nrs.map((n) => p.kies[n - 1]).filter(Boolean);
+      if (!chosen.length) return `Kies een nummer van 1 tot ${p.kies.length}.`;
+      const rang = pick[2] ? parseRank(pick[2]) : p.rang;
+      if (pick[2] && !rang) return "Die rang ken ik niet. Kies A, B, C of zwart.";
+      const q = { ...p, kies: null, mensen: [...p.mensen, ...chosen], dagen: pick[3] ? Number(pick[3]) : p.dagen };
+      if (!rang) {
+        pendingRank = q;
+        return `${q.mensen.map((x) => x.naam || prettyNumber(x.id)).join(" en ")}. ${rankQuestion()}`;
+      }
+      pendingRank = null;
+      return applyPending(q, rang, q.dagen);
+    }
     if (p.rang && /^\s*(ja|jep|yes|ok(?:é|e|ay)?|klopt|prima|doe maar|graag)\b[\s.!]*$/i.test(text)) {
       pendingRank = null;
       return applyPending(p, p.rang, p.dagen);
