@@ -3206,6 +3206,7 @@ GET_A_JOB_LINKS = [
     "https://youtu.be/aFoMYz_jWcs",
     "https://youtu.be/0UvtvJlkdes",
     "https://youtu.be/dQw4w9WgXcQ",
+    "https://youtu.be/6m7zJsg5hCU",
 ]
 DEFAULT_JOKES = [
     {"wie": ["31613374236", "diederick"], "kans": 0.2,
