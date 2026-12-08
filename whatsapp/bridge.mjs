@@ -1489,7 +1489,7 @@ async function handleGuest(sock, m, jid, id, max, owner = false) {
     const res = await fetch(`http://127.0.0.1:${PORT}/api/gast`, {
       method: "POST",
       headers: { "content-type": "application/json", "X-Assistent-Bridge": TOKEN },
-      body: JSON.stringify({ tekst: text, naam: m.pushName || "huisgenoot", eigenaar: owner,
+      body: JSON.stringify({ tekst: text, naam: m.pushName || "huisgenoot", eigenaar: owner, nummer: id || "",
         groep: jid.endsWith("@g.us") ? jid : "", groepnaam: await groupName(sock, jid, text),
         ...(photo || {}) }),
       signal: AbortSignal.timeout(180_000),

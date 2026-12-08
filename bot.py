@@ -51,6 +51,7 @@ import ipaddress
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import sys
@@ -3194,6 +3195,43 @@ GUEST_PROMPT = (
 )
 
 
+# ---------- Grapjes per persoon (gasten) ----------
+# Bas' eigen grappen voor vrienden met toegang. Herkend aan nummer, of anders aan WhatsApp-naam.
+# Aanpassen kan in data/grappen.json (zelfde vorm); bestaat dat niet, dan gelden deze.
+GET_A_JOB_LINKS = [
+    "https://www.instagram.com/reel/DdcULJkN4cw/",
+    "https://www.instagram.com/reel/DfM9PRHO7W6/",
+    "https://www.instagram.com/reel/DO_xSF4Eo2y/",
+    "https://youtu.be/3RP6GyCtOAA",
+    "https://youtu.be/aFoMYz_jWcs",
+    "https://youtu.be/0UvtvJlkdes",
+    "https://youtu.be/dQw4w9WgXcQ",
+]
+DEFAULT_JOKES = [
+    {"wie": ["31613374236", "diederick"], "kans": 0.2,
+     "prompt": "Verwerk deze keer luchtig en onverwacht iets over stroopwafels in je antwoord."},
+    {"wie": ["31630363285", "paul"],
+     "als": r"ondernem|onderneming|eigen (bedrijf|zaak)|bedrijf (starten|beginnen|opzetten)|business|start-?up|"
+            r"rijk worden|snel rijk|geld verdienen|passief inkomen|million|miljoen|side ?hustle|dropshipp|"
+            r"make me money|financ\w* vrij|investeer|beleggen",
+     "antwoord": "Get a job. {link}", "links": GET_A_JOB_LINKS},
+]
+
+
+def load_jokes() -> list:
+    try:
+        data = json.loads((DATA_DIR / "grappen.json").read_text())
+        return data if isinstance(data, list) else DEFAULT_JOKES
+    except (OSError, ValueError):
+        return DEFAULT_JOKES
+
+
+def jokes_for(number: str, name: str) -> list:
+    name = name.lower()
+    return [j for j in load_jokes() if any(
+        (w.isdigit() and w == number) or (not w.isdigit() and w.lower() in name) for w in j.get("wie", []))]
+
+
 async def api_gast(request):
     """Vraag van een huisgenoot (via de WhatsApp-brug): rooster en algemene vragen, niets persoonlijks."""
     body = await request.json()
@@ -3213,6 +3251,15 @@ async def api_gast(request):
                 return jres({"antwoorden": [info]})
             return jres({"antwoorden": [], "fotos": [{"data": base64.b64encode(image).decode(),
                                                       "tekst": info or "🎨"}]})
+        jokes = [] if owner else jokes_for(re.sub(r"\D", "", str(body.get("nummer") or "")), name)
+        joke_prompt = ""
+        for j in jokes:
+            if j.get("als") and j.get("antwoord") and re.search(j["als"], text, re.IGNORECASE):
+                track("gast")
+                link = random.choice(j.get("links") or [""])
+                return jres({"antwoorden": [j["antwoord"].replace("{link}", link).strip()]})
+            if j.get("prompt") and not j.get("als") and random.random() < float(j.get("kans", 1)):
+                joke_prompt += "\n" + j["prompt"]
         answer = None if photo else (roster_command(text, who, owner=owner) or house_list_command(text, who))
         if answer is None and len(text) < 60 and (CAN_DO_QUESTION.search(text) or HELP_QUESTION.search(text)):
             answer = GUEST_CAN_DO_TEXT
@@ -3224,7 +3271,7 @@ async def api_gast(request):
         if answer is None:
             now = datetime.now(TZ)
             system = (f"{GUEST_PROMPT}\nHuidige datum en tijd: {fmt(now)}.\n"
-                      f"De vraag komt van: {name}.\nHuisrooster:\n{roster_context()}")
+                      f"De vraag komt van: {name}.\nHuisrooster:\n{roster_context()}{joke_prompt}")
             if WEATHER_WORDS.search(text):
                 try:
                     data = await fetch_forecast()
