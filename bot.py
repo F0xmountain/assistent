@@ -3055,7 +3055,7 @@ if web is not None:
         # De WhatsApp-brug draait op deze laptop en mag alleen de chat gebruiken.
         bridge = request.headers.get("X-Assistent-Bridge", "")
         if bridge:
-            if (BRIDGE_TOKEN and request.path in ("/api/chat", "/api/whatsapp", "/api/gast", "/api/groepherinnering", "/api/groepherinneringen", "/api/roostergroep", "/api/rondvraag", "/api/spelscore")
+            if (BRIDGE_TOKEN and request.path in ("/api/chat", "/api/whatsapp", "/api/gast", "/api/groepherinnering", "/api/groepherinneringen", "/api/roostergroep", "/api/rondvraag", "/api/spelscore", "/api/onthoud")
                     and hmac.compare_digest(bridge.encode(), BRIDGE_TOKEN.encode())):
                 return await handler(request)
             log.warning("App: WhatsApp-brug geweigerd (verkeerde sleutel)")
@@ -3295,6 +3295,16 @@ ROUND_PROMPT = (
 )
 
 
+async def api_onthoud(request):
+    """De WhatsApp-brug handelde een bericht van de eigenaar zelf af: zet het in het gesprek,
+    zodat de assistent vervolgberichten ("1 is paul") begrijpt."""
+    body = await request.json()
+    vraag, antwoord = str(body.get("vraag") or "")[:1000], str(body.get("antwoord") or "")[:2000]
+    if vraag and antwoord:
+        remember(ALLOWED_USER_ID, vraag, antwoord)
+    return jres({"antwoorden": ["ok"]})
+
+
 async def api_spelscore(request):
     """Screenshot uit een groep: is het een Krillion-uitslag? Dan het percentage ('better than NN%')."""
     body = await request.json()
@@ -3528,6 +3538,7 @@ async def start_web(tg_app: Application) -> None:
     webapp.router.add_post("/api/roostergroep", api_roostergroep)
     webapp.router.add_post("/api/rondvraag", api_rondvraag)
     webapp.router.add_post("/api/spelscore", api_spelscore)
+    webapp.router.add_post("/api/onthoud", api_onthoud)
     webapp.router.add_post("/api/groepherinneringen", api_groepherinneringen)
     webapp.router.add_get("/api/agenda", api_agenda)
     webapp.router.add_post("/api/agenda/weg", api_agenda_weg)
@@ -4245,7 +4256,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
         return
 
     if not routed:
-        kind, order = await route_message(msg.chat_id, text)
+        # Eerst de assistent met functies. Lukt Gemini niet, dan de oude verdeler als reserve.
+        try:
+            if await agent_turn(update, context, text):
+                return
+            kind, order = "vraag", ""
+        except Exception as exc:
+            log.warning("Assistent met functies mislukt, oude verdeler: %s", short_reason(exc))
+            kind, order = await route_message(msg.chat_id, text)
         if kind in ROUTER_BRIDGE:
             if isinstance(msg, WebMsg):
                 msg.rewrite = order   # de WhatsApp-brug voert dit uit (groepen en personen)
@@ -5565,6 +5583,191 @@ async def route_message(chat_id: int, text: str) -> tuple[str, str]:
         return "vraag", ""
     log.info("Verdeler: %s -> %s", kind, order[:120])
     return kind, order
+
+
+
+# ---------- Assistent met functies ----------
+# Gemini krijgt de functies van de bot en het gesprek erbij, en kiest zelf wat er moet gebeuren.
+# Zo begrijpt hij ook vervolgberichten ("1 is paul", "welke opties?") en zegt hij nooit
+# "dat kan ik niet" over iets wat de bot wel kan. Functies:
+#   opdracht   -> een vaste opdracht in de bot zelf (trein, herinnering, agenda, lijst, plaatje, ...)
+#   whatsapp   -> een opdracht voor de WhatsApp-brug (groepen, personen, toegang, rondvraag, ...)
+#   groepsleden-> wie zit er in een groep, met nummer, naam (als bekend) en rang
+# Gewone vragen (zonder functie) gaan daarna door de bestaande route met zoeken en geheugen.
+
+AGENT_PROMPT = (
+    "Je bent het brein van de persoonlijke assistent-bot van {eigenaar}. Hij praat met je via WhatsApp of Telegram. "
+    "Je hebt functies om dingen echt te doen. Gebruik ze zodra het bericht om een actie of om gegevens "
+    "van de bot gaat. Zeg NOOIT dat je iets niet kunt als een functie het kan; probeer het eerst.\n\n"
+    "Wat de bot kan (vaste vormen voor 'opdracht'):\n"
+    "- trein: 'trein van <station> naar <station>' (+ ' om HH:MM' of ' voor HH:MM'), 'vertrek <station>'. "
+    "Geen vertrekstation genoemd: '{thuis}'.\n"
+    "- plaatje: 'maak een plaatje van <beschrijving>'.\n"
+    "- herinnering voor de eigenaar zelf: 'herinner me <wanneer> <wat>'. Overzicht: 'lijst'. Weghalen: 'verwijder <nr>'.\n"
+    "- agenda: 'zet <wanneer> <wat> in mijn agenda'. Overzicht: 'afspraken'.\n"
+    "- lijstjes: 'zet <dingen> op de boodschappenlijst', 'zet <taak> op de takenlijst'. Zien: 'boodschappen', 'taken'.\n"
+    "- notitie: 'onthoud dat <feit>'. Over de eigenaar: 'onthoud over mij: <feit>'.\n"
+    "- verjaardag: 'verjaardag <naam> <dag> <maand>'. Huisrooster: 'rooster', '<taak> gedaan'.\n"
+    "- instellingen: 'instellingen' of '<instelling> <waarde>' met instelling uit: {instellingen}.\n"
+    "- briefje, weer, uitgaven, kluis, geheugen.\n\n"
+    "Vaste vormen voor 'whatsapp' (groepen en andere mensen):\n"
+    "- bericht: 'stuur <wanneer of dit> naar <groep of naam>: <tekst>' (wanneer bijv. 'morgen om 9', "
+    "'elke maandag en donderdag om 21:45').\n"
+    "- iemand anders herinneren: 'herinner <naam> <wanneer> aan <wat>'.\n"
+    "- rondvraag: 'vraag in <groep> tot HH:MM: <vraag>'. Peiling: 'poll in <groep>: <vraag>? <optie>, <optie>'.\n"
+    "- autoantwoord: 'als <naam of iedereen> stuurt \"<tekst>\" antwoord \"<antwoord>\"'. Zien: 'autoantwoorden'.\n"
+    "- toegang tot de bot: 'toegang' (lijst), 'toegang 0612345678 B', 'toegang 0612345678 weg', "
+    "'toegang <naam>, <naam> uit <groep> rang <A/B/C/zwart/?>'. Rangen: A = onbeperkt, B = 5 vragen per dag, "
+    "C = 2 per dag, zwart = genegeerd. Mensen met toegang kunnen de bot vragen stellen en het rooster gebruiken, "
+    "nooit de agenda, notities of uitgaven van de eigenaar.\n"
+    "- antwoord op een vraag die de brug net stelde (zie het gesprek), bijv. '1 en 2 B', 'ja', 'nee', 'C'.\n\n"
+    "Regels:\n"
+    "- Wil hij mensen uit een groep iets geven of sturen en weet je hun nummer niet zeker: roep eerst "
+    "'groepsleden' aan. Koppel namen aan nummers alleen als dat zeker is (naam bekend of door hem genoemd).\n"
+    "- Toegang geven of een bericht naar een ander sturen: alleen als hij dat duidelijk vroeg. Twijfel je over "
+    "wie, welke rang of welke tekst: vraag het hem kort (zonder functie) en noem de keuzes.\n"
+    "- Na een functie: geef het resultaat kort door in je eigen woorden, of letterlijk als dat duidelijk is. "
+    "Verzin geen resultaten.\n"
+    "- Gewone vragen (kennis, nieuws, uitleg, gesprek) zonder actie: roep GEEN functie aan en antwoord met "
+    "alleen het woord VRAAG.\n"
+    "- Antwoord in het Nederlands, kort: hooguit 3 korte zinnen of een kort lijstje. Geen em-dashes."
+)
+
+
+def _fn(name: str, desc: str, **params) -> "types.FunctionDeclaration":
+    return types.FunctionDeclaration(
+        name=name, description=desc,
+        parameters=types.Schema(type="OBJECT", properties={
+            k: types.Schema(type="STRING", description=v) for k, v in params.items()}, required=list(params)),
+    )
+
+
+AGENT_TOOLS = types.Tool(function_declarations=[
+    _fn("opdracht", "Voer een vaste opdracht uit in de bot zelf en krijg het antwoord van de bot terug.",
+        tekst="De opdracht in een vaste vorm, bijv. 'trein van Utrecht Centraal naar Amsterdam Zuid'."),
+    _fn("whatsapp", "Voer een opdracht uit via WhatsApp: groepen, andere mensen, toegang, rondvraag, peiling, "
+        "autoantwoord, of een antwoord op een vraag van de brug. Geeft het antwoord van de brug terug.",
+        tekst="De opdracht in een vaste vorm, bijv. 'toegang 0612345678 B'."),
+    _fn("groepsleden", "Leden van een WhatsApp-groep met telefoonnummer, naam (als bekend) en toegangsrang.",
+        groep="(Deel van de) groepsnaam, bijv. 'lange leidse'."),
+])
+
+
+async def bridge_call(path: str, body: dict) -> str:
+    """Vraag aan de WhatsApp-brug op deze laptop. Geeft tekst terug, ook bij fouten."""
+    if not BRIDGE_TOKEN:
+        return "WhatsApp is niet gekoppeld, dit kan nu niet."
+    try:
+        async with httpx.AsyncClient(timeout=90, trust_env=False) as client:
+            r = await client.post(f"http://127.0.0.1:{WA_PUSH_PORT}{path}", json=body,
+                                  headers={"X-Assistent-Bridge": BRIDGE_TOKEN})
+        if r.status_code == 503:
+            return "WhatsApp is nu niet verbonden."
+        if r.status_code != 200:
+            return f"De WhatsApp-brug gaf fout {r.status_code}. Misschien moet de brug bijgewerkt worden."
+        return str(r.json().get("antwoord") or "")
+    except Exception as exc:
+        return f"De WhatsApp-brug reageerde niet ({type(exc).__name__})."
+
+
+async def run_bot_order(update, context, order: str) -> str:
+    """Voer een vaste opdracht uit alsof de eigenaar die typte; vang het antwoord op."""
+    from types import SimpleNamespace
+    msg = update.effective_message
+    sub = WebMsg()
+    sub.chat_id, sub.text = msg.chat_id, order
+    u2 = SimpleNamespace(effective_message=sub, effective_user=update.effective_user,
+                         effective_chat=update.effective_chat)
+    c2 = SimpleNamespace(bot=WebBot(sub), application=context.application,
+                         job_queue=context.application.job_queue, args=[])
+    found = wa_command(order)
+    if found:
+        c2.args = found[1]
+        await found[0](u2, c2)
+    else:
+        await handle_text(u2, c2, order, routed=True)
+    # Plaatjes, spraak en bestanden gaan meteen door naar de eigenaar.
+    for img in sub.images:
+        await msg.reply_photo(photo=base64.b64decode(img["data"]), caption=img.get("tekst") or None)
+    for v in sub.voices:
+        if isinstance(msg, WebMsg):
+            msg.voices.append(v)
+        else:
+            await context.bot.send_voice(chat_id=msg.chat_id, voice=v)
+    for d in sub.documents:
+        await msg.reply_document(document=base64.b64decode(d["data"]), filename=d["naam"], caption=d.get("tekst") or None)
+    extra = f" (+{len(sub.images)} plaatje(s) gestuurd)" if sub.images else ""
+    return ("\n".join(strip_tags(r) for r in sub.replies) or "(uitgevoerd)") + extra
+
+
+async def agent_generate(contents, config):
+    """Zoals generate(), maar met functies: hoofdmodel, bij drukte het reservemodel."""
+    global main_busy_until
+    track("verzoek")
+    models = [GEMINI_MODEL] + ([fallback_model] if fallback_model else [])
+    if fallback_model and time.monotonic() < main_busy_until:
+        models.reverse()
+    last = None
+    for model in models:
+        try:
+            return await _call(model, contents, config)
+        except Exception as exc:
+            last = exc
+            track(error_kind(exc))
+            if not is_retryable(exc):
+                raise
+            if model == GEMINI_MODEL:
+                main_busy_until = time.monotonic() + 600
+            log.warning("Assistent: %s lukte niet (%s).", model, short_reason(exc))
+    raise last
+
+
+async def agent_turn(update, context, text: str) -> bool:
+    """True als de assistent het bericht afhandelde; False = gewone vraag, ga door met de normale route."""
+    msg = update.effective_message
+    hist = [c for c in history[msg.chat_id] if c.parts and c.parts[0].text][-10:]
+    contents = list(hist) + [types.Content(role="user", parts=[types.Part(text=
+        f"[{fmt(datetime.now(TZ))}] {text}")])]
+    config = types.GenerateContentConfig(
+        system_instruction=AGENT_PROMPT.format(eigenaar=OWNER_NAME or "de eigenaar", thuis=HOME_STATION,
+                                               instellingen=", ".join(SETTINGS)),
+        tools=[AGENT_TOOLS],
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+    )
+    used = []
+    for _ in range(5):
+        response = await agent_generate(contents, config)
+        calls = response.function_calls or []
+        if not calls:
+            answer = (response.text or "").strip()
+            if not used and (not answer or answer.upper().startswith("VRAAG")):
+                return False
+            answer = answer or "\n".join(used[-1:]) or "Gedaan."
+            await msg.reply_text(answer)
+            remember(msg.chat_id, text, answer)
+            return True
+        contents.append(response.candidates[0].content)
+        parts = []
+        for call in calls:
+            args = dict(call.args or {})
+            arg = str(args.get("tekst") or args.get("groep") or "").strip()[:1500]
+            log.info("Assistent: %s(%s)", call.name, arg[:120])
+            if call.name == "opdracht":
+                result = await run_bot_order(update, context, arg)
+            elif call.name == "whatsapp":
+                result = await bridge_call("/opdracht", {"tekst": arg}) or \
+                    "De brug begreep deze opdracht niet. Gebruik een van de vaste vormen."
+            elif call.name == "groepsleden":
+                result = await bridge_call("/leden", {"groep": arg})
+            else:
+                result = "Onbekende functie."
+            used.append(result)
+            parts.append(types.Part.from_function_response(name=call.name, response={"resultaat": result[:3000]}))
+        contents.append(types.Content(role="user", parts=parts))
+    answer = used[-1] if used else "Dat lukte niet. Probeer het iets anders te zeggen."
+    await msg.reply_text(answer)
+    remember(msg.chat_id, text, answer)
+    return True
 
 
 # ---------- Opstarten ----------

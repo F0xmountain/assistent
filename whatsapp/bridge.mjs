@@ -186,7 +186,7 @@ let connected = false;
 function startPushServer() {
   const server = http.createServer(async (req, res) => {
     const done = (code, text) => { res.writeHead(code, { "content-type": "text/plain" }); res.end(text); };
-    if (req.method !== "POST" || req.url !== "/send") return done(404, "onbekend");
+    if (req.method !== "POST" || !["/send", "/opdracht", "/leden"].includes(req.url)) return done(404, "onbekend");
     if (!TOKEN || req.headers["x-assistent-bridge"] !== TOKEN) return done(403, "geen toegang");
     if (!connected || !current || !ALLOWED.length) return done(503, "WhatsApp niet verbonden");
     let raw = "";
@@ -196,6 +196,13 @@ function startPushServer() {
     }
     try {
       const body = JSON.parse(raw || "{}");
+      if (req.url !== "/send") {
+        // De assistent in de bot gebruikt de brug als functie: een opdracht uitvoeren of groepsleden opvragen.
+        const antwoord = req.url === "/leden" ? await membersText(current, String(body.groep || ""))
+          : await ownerOrder(current, String(body.tekst || ""));
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ antwoord: antwoord || "" }));
+      }
       // Standaard naar jou; de bot mag ook naar een groep sturen (groepsherinneringen).
       // Een persoon mag alleen als die toegang heeft (rang A, B of C), nooit iemand op zwart of een onbekende.
       const person = typeof body.naar === "string" && body.naar.endsWith("@s.whatsapp.net")
@@ -1534,6 +1541,8 @@ async function handle(sock, m) {
       || (await ownerNaturalGroupCommand(sock, m)) || (await ownerAccessCommand(sock, m));
     if (reply) {
       await sock.sendMessage(jid, { text: reply });
+      // In het gesprek van de bot zetten, zodat de assistent een vervolgbericht begrijpt.
+      callBot("/api/onthoud", { vraag: messageText(m) || "(contact gedeeld)", antwoord: reply }).catch(() => {});
       return;
     }
   }
