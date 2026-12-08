@@ -5911,7 +5911,7 @@ def parse_ranks(text: str, count: int):
 async def give_ranks(doelen: list, ranks: list) -> str:
     results = []
     for wie, rank in zip(doelen, ranks):
-        results.append(await bridge_call("/opdracht", {"tekst": f"toegang {wie} {rank}"}) or f"Dat lukte niet voor {wie}.")
+        results.append(await bridge_call("/opdracht", {"tekst": f"toegang {wie} rang {rank}"}) or f"Dat lukte niet voor {wie}.")
     return "\n".join(results)
 
 
@@ -5982,7 +5982,10 @@ async def agent_turn(update, context, text: str) -> bool:
         remember(msg.chat_id, text, msg_answer)
         return True
     used, to_confirm, ask_rank = [], [], []
-    owner_named_rank = bool(OWNER_RANK_RE.search(text))
+    owner_named_rank = bool(OWNER_RANK_RE.search(text) or RANK_REPLY_RE.match(NO_PREFIX_RE.sub("", text, count=1)))
+    # Alleen een rang als antwoord ("b en b") op een vraag van de assistent: die rang is al gekozen, niet nog eens vragen.
+    owner_rank_reply = {r.lower() for r in re.findall(r"\b(a|b|c|zwart)\b", text, re.IGNORECASE)} \
+        if RANK_REPLY_RE.match(NO_PREFIX_RE.sub("", text, count=1)) else set()
     for _ in range(5):
         response = await agent_generate(contents, config)
         calls = response.function_calls or []
@@ -6007,6 +6010,9 @@ async def agent_turn(update, context, text: str) -> bool:
                     and ORDER_RANK_RE.match(arg).group(2).lower() != "weg":
                 ask_rank.append(arg)   # rang niet genoemd: de bot kiest nooit zelf, hij vraagt het
                 result = "Klaargezet; de bot vraagt de eigenaar welke rang."
+            elif call.name == "whatsapp" and ORDER_RANK_RE.match(arg) and owner_rank_reply \
+                    and ORDER_RANK_RE.match(arg).group(2).lower() in owner_rank_reply:
+                result = await give_ranks(rank_targets([arg]), [ORDER_RANK_RE.match(arg).group(2)] * len(rank_targets([arg])))
             elif call.name == "whatsapp" and CONFIRM_RE.match(arg):
                 to_confirm.append(arg)
                 result = "Klaargezet; de bot vraagt de eigenaar om bevestiging."

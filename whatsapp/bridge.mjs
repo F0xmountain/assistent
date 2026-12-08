@@ -862,8 +862,18 @@ async function ownerOrder(sock, tekst) {
   if (!tekst) return "Lege opdracht.";
   const jid = `${ALLOWED[0]}@s.whatsapp.net`;
   const fake = { key: { remoteJid: jid, fromMe: false, id: `opdracht-${Date.now()}` }, message: { conversation: tekst } };
-  const r = /^toegang\b/i.test(tekst) ? await ownerAccessCommand(sock, fake)
-    : ownerAutoCommand(fake) || (await ownerPlanCommand(sock, fake)) || (await ownerGroupCommand(sock, fake))
+  if (/^toegang\b/i.test(tekst)) {
+    const r = await ownerAccessCommand(sock, fake);
+    // De bot heeft de rang al met jou afgesproken: niet nog eens "ja of nee" vragen.
+    const p = pendingRank;
+    if (p && p.rang && !p.kies && /Antwoord ja of nee\.?/.test(r || "")) {
+      pendingRank = null;
+      const extra = String(r).split("\n\n").slice(2).join("\n\n");
+      return [applyPending(p, p.rang, p.dagen), extra].filter(Boolean).join("\n\n");
+    }
+    return r || "";
+  }
+  const r = ownerAutoCommand(fake) || (await ownerPlanCommand(sock, fake)) || (await ownerGroupCommand(sock, fake))
       || (await ownerNaturalGroupCommand(sock, fake)) || (await ownerAccessCommand(sock, fake));
   return r || "";
 }
