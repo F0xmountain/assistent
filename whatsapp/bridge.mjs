@@ -186,7 +186,7 @@ let connected = false;
 function startPushServer() {
   const server = http.createServer(async (req, res) => {
     const done = (code, text) => { res.writeHead(code, { "content-type": "text/plain" }); res.end(text); };
-    if (req.method !== "POST" || !["/send", "/opdracht", "/leden"].includes(req.url)) return done(404, "onbekend");
+    if (req.method !== "POST" || !["/send", "/opdracht", "/leden", "/berichten"].includes(req.url)) return done(404, "onbekend");
     if (!TOKEN || req.headers["x-assistent-bridge"] !== TOKEN) return done(403, "geen toegang");
     if (!connected || !current || !ALLOWED.length) return done(503, "WhatsApp niet verbonden");
     let raw = "";
@@ -199,6 +199,7 @@ function startPushServer() {
       if (req.url !== "/send") {
         // De assistent in de bot gebruikt de brug als functie: een opdracht uitvoeren of groepsleden opvragen.
         const antwoord = req.url === "/leden" ? await membersText(current, String(body.groep || ""))
+          : req.url === "/berichten" ? await messagesText(current, String(body.wie || ""), String(body.dag || ""))
           : await ownerOrder(current, String(body.tekst || ""));
         res.writeHead(200, { "content-type": "application/json" });
         return res.end(JSON.stringify({ antwoord: antwoord || "" }));
@@ -401,6 +402,128 @@ function contextInfo(m) {
     c.documentMessage?.contextInfo ||
     {}
   );
+}
+
+// ---------- Ruis: reacties, bewerkingen, systeemberichten ----------
+// Een emoji-reactie, bewerking of "bericht verwijderd" is geen vraag. Die negeert de bot helemaal
+// (geen antwoord, telt niet mee voor de dagelijkse vragen van gasten).
+const NOISE_KEYS = new Set(["reactionMessage", "encReactionMessage", "protocolMessage", "editedMessage",
+  "pollUpdateMessage", "keepInChatMessage", "pinInChatMessage", "senderKeyDistributionMessage",
+  "messageContextInfo", "deviceSentMessage", "callLogMesssage", "callLogMessage", "botInvokeMessage"]);
+
+function contentKeys(m) {
+  let c = m.message || {};
+  // Verdwijnende en eenmalig-bekijken-berichten zitten een laag dieper.
+  for (const wrap of ["ephemeralMessage", "viewOnceMessage", "viewOnceMessageV2", "viewOnceMessageV2Extension"]) {
+    if (c[wrap]?.message) c = c[wrap].message;
+  }
+  return Object.keys(c).filter((k) => c[k] != null);
+}
+
+function isNoise(m) {
+  const keys = contentKeys(m);
+  return !keys.length || keys.every((k) => NOISE_KEYS.has(k));
+}
+
+// Wat voor bericht is het? Voor het logboek en om vriendelijk te antwoorden op media zonder tekst.
+function messageKind(m) {
+  const keys = contentKeys(m);
+  if (keys.includes("stickerMessage")) return "sticker";
+  if (keys.includes("videoMessage") || keys.includes("ptvMessage")) return "video";
+  if (keys.includes("audioMessage")) return "spraak";
+  if (keys.includes("imageMessage")) return "foto";
+  if (keys.some((k) => k.startsWith("document"))) return "document";
+  if (keys.includes("locationMessage") || keys.includes("liveLocationMessage")) return "locatie";
+  if (keys.includes("contactMessage") || keys.includes("contactsArrayMessage")) return "contact";
+  if (keys.some((k) => k.startsWith("pollCreation"))) return "peiling";
+  return "tekst";
+}
+
+// ---------- Logboek van ontvangen berichten ----------
+// Zodat je de bot kunt vragen "hoeveel berichten kreeg je vandaag van Paul?". Alleen wie, waar, wanneer,
+// soort en het begin van de tekst (max 120 tekens). Bewaard: 3 dagen. Alleen opvraagbaar in jouw privéchat.
+const LOG_FILE = "/opt/assistent/data/whatsapp-berichten.json";
+const LOG_DAYS = 3;
+let msgLog = [];
+try { msgLog = JSON.parse(fs.readFileSync(LOG_FILE, "utf8")); } catch {}
+let logDirty = false;
+setInterval(() => {
+  if (!logDirty) return;
+  logDirty = false;
+  const cutoff = Date.now() - LOG_DAYS * 86400_000;
+  msgLog = msgLog.filter((x) => x.t >= cutoff).slice(-8000);
+  try { fs.writeFileSync(LOG_FILE, JSON.stringify(msgLog)); } catch (e) { say(`Berichtenlog opslaan mislukt: ${e.message}`); }
+}, 60_000);
+
+function logIncoming(m, jid, numbers) {
+  // Telefoonnummer als dat bekend is (zelfde sleutel als bij de namen), anders het anonieme lid-nummer.
+  const k = m.key;
+  const pn = [k.participantAlt, k.participant, k.remoteJidAlt, k.remoteJid].find((j) => j?.endsWith("@s.whatsapp.net"));
+  const id = (pn ? digits(jidId(pn)) : "") || numbers[0] || jidId(jid);
+  const ts = Number(m.messageTimestamp || 0) * 1000 || Date.now();
+  msgLog.push({ t: ts, van: id, naam: String(m.pushName || "").slice(0, 60), chat: jid, soort: messageKind(m),
+    tekst: messageText(m).slice(0, 120) });
+  logDirty = true;
+}
+
+const groupNames = new Map();   // jid -> groepsnaam (cache)
+async function chatName(sock, jid) {
+  if (!jid.endsWith("@g.us")) return "privé";
+  if (!groupNames.has(jid)) {
+    try { groupNames.set(jid, (await sock.groupMetadata(jid)).subject || "groep"); } catch { return "groep"; }
+  }
+  return groupNames.get(jid);
+}
+
+function dayRange(dag) {
+  const d = squash(dag);
+  const start = new Date();
+  start.setHours(0, 0, 0, 0);
+  if (/eergisteren/.test(d)) start.setDate(start.getDate() - 2);
+  else if (/gisteren/.test(d)) start.setDate(start.getDate() - 1);
+  else if (/^\d{4} \d{2} \d{2}$/.test(d)) return [new Date(dag).setHours(0, 0, 0, 0), new Date(dag).setHours(24, 0, 0, 0)];
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+  return [start.getTime(), end.getTime()];
+}
+
+function senderName(x) {
+  return names[x.van]?.naam || x.naam || access[x.van]?.naam || prettyNumber(x.van);
+}
+
+// Voor jou (privéchat): wie stuurde de bot hoeveel berichten, of wat stuurde één persoon.
+async function messagesText(sock, wie, dag) {
+  const [from, to] = dayRange(dag || "vandaag");
+  const label = /gisteren/i.test(dag) ? (/eer/i.test(dag) ? "eergisteren" : "gisteren")
+    : /\d{4}-\d{2}-\d{2}/.test(dag) ? dag : "vandaag";
+  const own = new Set(ALLOWED);
+  const rows = msgLog.filter((x) => x.t >= from && x.t < to && !own.has(x.van));
+  const since = msgLog.length ? new Date(Math.min(...msgLog.map((x) => x.t))) : null;
+  const note = since && since.getTime() > from ? `\n(Ik tel pas sinds ${since.toLocaleString("nl-NL", { weekday: "short", hour: "2-digit", minute: "2-digit" })}.)` : "";
+  const time = (t) => new Date(t).toLocaleTimeString("nl-NL", { hour: "2-digit", minute: "2-digit" });
+  if (wie.trim()) {
+    const first = wie.trim().split(/\s+/)[0];
+    const match = (w) => rows.filter((x) => nameMatches(w, senderName(x)) || nameMatches(w, x.naam)
+      || (digits(w).length >= 6 && x.van.endsWith(digits(w).replace(/^0/, ""))));
+    let mine = match(wie);
+    if (!mine.length && first !== wie.trim()) mine = match(first);
+    if (!mine.length) return `${label}: 0 berichten van ${wie} ontvangen.${note}`;
+    const per = new Map();
+    for (const x of mine) per.set(x.chat, (per.get(x.chat) || 0) + 1);
+    const waar = [];
+    for (const [chat, n] of per) waar.push(`${await chatName(sock, chat)} ${n}`);
+    const last = mine.slice(-5).map((x) => `- ${time(x.t)} ${x.tekst ? `"${x.tekst}"` : `(${x.soort})`}`);
+    return `${label}: ${mine.length} bericht${mine.length === 1 ? "" : "en"} van ${senderName(mine[0])} (${waar.join(", ")}).\n`
+      + `Laatste:\n${last.join("\n")}${note}`;
+  }
+  if (!rows.length) return `${label}: nog geen berichten van anderen ontvangen.${note}`;
+  const count = new Map();
+  for (const x of rows) {
+    const k = senderName(x);
+    count.set(k, (count.get(k) || 0) + 1);
+  }
+  const top = [...count].sort((a, b) => b[1] - a[1]).slice(0, 12).map(([n, c]) => `- ${n}: ${c}`);
+  return `${label}: ${rows.length} berichten van ${count.size} mensen.\n${top.join("\n")}${note}`;
 }
 
 // Foto in het bericht zelf, of in het bericht waar iemand op reageert ("@bot maak hier een schilderij van").
@@ -1520,7 +1643,14 @@ async function handleGuest(sock, m, jid, id, max, owner = false) {
   }
   const text = stripMentions(messageText(m)).slice(0, 1000);
   if (!text) {
-    await sock.sendMessage(jid, { text: "Stuur me je vraag als tekst, met @ ervoor." }, { quoted: m });
+    // Geen tekst: sticker negeren, bij video of spraak vriendelijk zeggen wat wel kan.
+    // In een privégesprek is geen @ nodig; dat zeggen we dan ook niet.
+    const kind = messageKind(m);
+    if (kind === "sticker" || kind === "contact" || kind === "peiling" || kind === "tekst") return;
+    const what = { video: "video's", spraak: "spraakberichten", foto: "foto's zonder vraag", document: "bestanden",
+      locatie: "locaties" }[kind] || "dit soort berichten";
+    const hint = kind === "foto" ? "Zet je vraag bij de foto, bijvoorbeeld \"wat is dit?\"." : "Typ je vraag maar.";
+    await sock.sendMessage(jid, { text: `Ik kan (nog) niets met ${what}. ${hint}` }, { quoted: m });
     return;
   }
   await sock.sendPresenceUpdate("composing", jid);
@@ -1553,10 +1683,12 @@ async function handle(sock, m) {
   const jid = m.key.remoteJid || "";
   if (m.key.fromMe || !m.message) return;
   if (jid === "status@broadcast" || jid.endsWith("@newsletter")) return;
+  if (isNoise(m)) return;   // reacties, bewerkingen, systeemberichten: geen antwoord
   const isGroup = jid.endsWith("@g.us");
 
   const numbers = senderNumbers(m.key);
   const allowed = numbers.some((n) => ALLOWED.includes(n));
+  if (!allowed) logIncoming(m, jid, numbers);
 
   // Automatische antwoorden (jouw regels). Niet voor jouw eigen privéberichten (daar stel je ze in)
   // en niet voor geblokkeerde afzenders.
