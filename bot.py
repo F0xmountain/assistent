@@ -635,12 +635,12 @@ async def generate(contents, system: str, json_output: bool = False, search: boo
     try:
         return await _generate_gemini(contents, config, json_output, busy)
     except Exception as exc:
-        if not is_retryable(exc) or json_output or not gemma_model:
+        if not is_retryable(exc) or not gemma_model:
             raise
         # Alle Gemini-modellen op of overbelast: het open Gemma-model heeft een veel ruimere gratis limiet.
         log.warning("Gemini lukt niet (%s), probeer %s.", short_reason(exc), gemma_model)
         try:
-            response = await gemma_generate(contents, system)
+            response = await gemma_generate(contents, system, json_output)
         except Exception as exc2:
             log.warning("Gemma lukte ook niet: %s", exc2)
             raise exc from None
@@ -648,15 +648,30 @@ async def generate(contents, system: str, json_output: bool = False, search: boo
         return response
 
 
-async def gemma_generate(contents, system: str):
-    """Zelfde vraag aan Gemma: geen systeeminstructie, zoeken of JSON, dus de instructie gaat voorop."""
+async def gemma_generate(contents, system: str, json_output: bool = False):
+    """Zelfde vraag aan Gemma: geen systeeminstructie, zoeken of JSON-modus, dus de instructie gaat voorop."""
+    if json_output:
+        system += "\nAntwoord met alleen geldige JSON, zonder uitleg en zonder ```."
+    else:
+        system += ("\nLet op: je kunt nu zelf geen acties uitvoeren (niets verwijderen, terugzetten, versturen, "
+                   "inplannen of opslaan). Vraagt iemand dat, zeg dan eerlijk dat het nu niet lukt en verzin nooit "
+                   "dat het gelukt is. Vaste opdrachten zoals /lijst, /verwijder 2, undo en "
+                   "'herinner me morgen om 9:00 ...' werken wel.")
     intro = [types.Content(role="user", parts=[types.Part(text=f"Instructies voor dit gesprek:\n{system}")]),
              types.Content(role="model", parts=[types.Part(text="Begrepen.")])]
     if isinstance(contents, str):
         contents = [types.Content(role="user", parts=[types.Part(text=contents)])]
     config = types.GenerateContentConfig(
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True))
-    return await _call(gemma_model, intro + list(contents), config)
+    response = await _call(gemma_model, intro + list(contents), config)
+    if not json_output:
+        return response
+    raw = (response.text or "").strip()
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)
+    m = re.search(r"[\[{].*[\]}]", raw, re.DOTALL)
+    from types import SimpleNamespace
+    return SimpleNamespace(text=m.group(0) if m else raw, candidates=getattr(response, "candidates", None),
+                           function_calls=None)
 
 
 async def _generate_gemini(contents, config, json_output: bool, busy: bool):
@@ -2070,6 +2085,16 @@ def describe_repeat(rep: dict) -> str:
     return f"elke {rep['day']}e van de maand om {clock}"
 
 
+def last_link(chat_id: int) -> str:
+    """Laatste link die in dit gesprek voorbijkwam (van jou of de bot)."""
+    for c in reversed(history[chat_id]):
+        for part in c.parts or []:
+            found = URL_ANY.findall(part.text or "")
+            if found:
+                return found[-1].rstrip(".,)")
+    return ""
+
+
 def describe(r: dict) -> str:
     group = f"[{r['groep']['naam']}] " if r.get("groep") else ""
     if r.get("repeat"):
@@ -2101,9 +2126,99 @@ async def fire_reminder(context: ContextTypes.DEFAULT_TYPE) -> None:
     if r.get("repeat"):
         await say(f"🔁 Herinnering: {r['text']}")
         return
+    if r.get("zeur") and not r.get("groep"):
+        await nag_fire(context, r, say)
+        return
     prefix = "⏰ Gemiste herinnering" if r.get("missed") else "⏰ Herinnering"
     await say(f"{prefix}: {r['text']}")
     save_json(REMINDERS_FILE, [x for x in load_json(REMINDERS_FILE) if x["id"] != r["id"]])
+
+
+NAG_MAX = 20   # hooguit zo vaak, daarna stopt de bot vanzelf
+
+
+async def nag_fire(context, r: dict, say) -> None:
+    """Zeur-herinnering: sturen en de volgende inplannen, tot de eigenaar 'gedaan' zegt."""
+    reminders = load_json(REMINDERS_FILE)
+    cur = next((x for x in reminders if x["id"] == r["id"]), None)
+    if cur is None:
+        return   # inmiddels gedaan of verwijderd
+    cur["keer"] = int(cur.get("keer", 0)) + 1
+    last = cur["keer"] >= NAG_MAX
+    await say(f"⏰ Herinnering: {cur['text']}\n"
+              + ("(Laatste keer; ik stop nu.)" if last else "(Zeg 'gedaan' als het klaar is, dan stop ik.)"))
+    if last:
+        save_json(REMINDERS_FILE, [x for x in reminders if x["id"] != cur["id"]])
+        return
+    nxt = datetime.now(TZ) + timedelta(minutes=int(cur["zeur"]))
+    if nxt.hour >= 23 or nxt.hour < 8:   # 's nachts niet zeuren: morgen om 9:00 verder
+        day = nxt.date() if nxt.hour < 8 else nxt.date() + timedelta(days=1)
+        nxt = datetime(day.year, day.month, day.day, 9, 0, tzinfo=TZ)
+    cur["due"] = nxt.isoformat()
+    cur.pop("missed", None)
+    save_json(REMINDERS_FILE, reminders)
+    schedule(context.application, cur, nxt)
+
+
+DONE_RE = re.compile(r"^\s*(?:ik\s+)?(?:heb\s+(?:het|ik)\s+)?(?:het\s+is\s+|is\s+)?(?:gedaan|klaar|done|af|gelukt|check|✅|👍)"
+                     r"(?:\s+(?:hoor|joh|man|ermee))?[\s.!👍✅]*$", re.IGNORECASE)
+
+
+def nag_done(app) -> str | None:
+    """'Gedaan': stop de zeur-herinneringen die al minstens één keer kwamen."""
+    reminders = load_json(REMINDERS_FILE)
+    active = [x for x in reminders if x.get("zeur") and int(x.get("keer", 0)) > 0 and not x.get("groep")]
+    if not active:
+        return None
+    ids = {x["id"] for x in active}
+    save_json(REMINDERS_FILE, [x for x in reminders if x["id"] not in ids])
+    for x in active:
+        for job in app.job_queue.get_jobs_by_name(str(x["id"])):
+            job.schedule_removal()
+    remember_deleted(active)
+    return "👍 Top! Ik stop met herinneren: " + "; ".join(x["text"] for x in active)
+
+
+# ---------- Herinneringen terugzetten ("undo") ----------
+TRASH_FILE = DATA_DIR / "herinneringen-prullenbak.json"
+UNDO_RE = re.compile(r"^\s*(?:undo|ongedaan(?:\s+maken)?|maak\s+(?:dat|het)?\s*ongedaan|herstel\w*|terugzetten|"
+                     r"zet\s+(?:hem|het|die|deze|dat)\s+(?:weer\s+)?terug|terug\s*zetten|oeps\w*)\b[\s.!]*", re.IGNORECASE)
+
+
+def remember_deleted(items: list) -> None:
+    trash = load_json(TRASH_FILE) if TRASH_FILE.exists() else []
+    trash.append({"tijd": datetime.now(TZ).isoformat(), "items": items})
+    save_json(TRASH_FILE, trash[-10:])
+
+
+def undo_delete(app) -> str:
+    trash = load_json(TRASH_FILE) if TRASH_FILE.exists() else []
+    if not trash:
+        return "Er is niets om terug te zetten."
+    last = trash.pop()
+    save_json(TRASH_FILE, trash)
+    reminders = load_json(REMINDERS_FILE)
+    used = {x["id"] for x in reminders}
+    back, skipped = [], []
+    now = datetime.now(TZ)
+    for r in last["items"]:
+        r = dict(r)
+        r.pop("missed", None)
+        if r.get("due") and not r.get("repeat") and datetime.fromisoformat(r["due"]) <= now and not r.get("zeur"):
+            skipped.append(r["text"])
+            continue
+        if r["id"] in used:
+            r["id"] = max(used | {0}) + 1
+        used.add(r["id"])
+        reminders.append(r)
+        back.append(r)
+    save_json(REMINDERS_FILE, reminders)
+    for r in back:
+        due = None if r.get("repeat") else max(datetime.fromisoformat(r["due"]), now + timedelta(seconds=30))
+        schedule(app, r, due)
+    lines = [f"↩️ Teruggezet: {describe(r)}: {r['text']}" for r in back]
+    lines += [f"(Niet teruggezet, tijd is al voorbij: {t})" for t in skipped]
+    return "\n".join(lines) or "Er was niets meer om terug te zetten."
 
 
 def schedule(app: Application, r: dict, when=None) -> None:
@@ -2121,7 +2236,8 @@ def schedule(app: Application, r: dict, when=None) -> None:
         app.job_queue.run_monthly(fire_reminder, when=clock, day=rep["day"], data=r, name=name)
 
 
-def create_reminder(app: Application, chat_id: int, text: str, due=None, repeat=None, group: dict = None) -> dict:
+def create_reminder(app: Application, chat_id: int, text: str, due=None, repeat=None, group: dict = None,
+                    nag: int = 0) -> dict:
     reminders = load_json(REMINDERS_FILE)
     r = {
         "id": max((x["id"] for x in reminders), default=0) + 1,
@@ -2130,6 +2246,9 @@ def create_reminder(app: Application, chat_id: int, text: str, due=None, repeat=
     }
     if group:
         r["groep"] = group   # {"jid": ..., "naam": ...}
+    if nag and not repeat:
+        r["zeur"] = int(nag)   # blijft elke zoveel minuten komen tot je "gedaan" zegt
+        r["keer"] = 0
     if repeat:
         r["repeat"] = repeat
     else:
@@ -2140,9 +2259,159 @@ def create_reminder(app: Application, chat_id: int, text: str, due=None, repeat=
     return r
 
 
+# ---------- Herinneringen lezen zonder Gemini ----------
+# De meeste herinneringen hebben een vaste vorm: "elke maandag en donderdag om 21:50", "morgen om 9:00",
+# "over 10 minuten", "elk uur vanaf 9:00 tot ik zeg dat het gedaan is". Die leest de bot zelf, zodat
+# ze ook werken als de gratis Gemini-limiet op is. Alleen lastige zinnen gaan naar Gemini.
+WEEKDAY_NAMES = ["maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag"]
+URL_ANY = re.compile(r"https?://\S+")
+QUOTE_RE = re.compile(r"[\"“”„«»]([^\"“”„«»]{2,500})[\"“”„«»]|['‘’]([^'‘’]{2,500})['‘’](?=\s*[.!]?\s*$)")
+CLOCK_FREE = re.compile(r"\b(?:om|vanaf|tegen|rond|van)?\s*([01]?\d|2[0-3])(?:[:.]([0-5]\d)|\s*(?:uur|u)\b)", re.IGNORECASE)
+NAG_RE = re.compile(r"\b(?:elk(?:e)?|ieder(?:e)?)\s+(?:(half)\s+uur|uur|(\d{1,3})\s*min\w*|kwartier)\b"
+                    r"|\btot(?:dat)?\s+ik\s+(?:zeg|meld|laat weten)\b.*\b(gedaan|klaar|af)\b"
+                    r"|\bblijf\s+(?:me\s+)?(?:herinneren|zeuren|sturen)\b", re.IGNORECASE)
+NAG_UNTIL_RE = re.compile(r"\b(?:tot(?:dat)?|totdat)\s+ik\b.*$|\bblijf\s+(?:me\s+)?\w+.*$", re.IGNORECASE)
+
+
+def _weekday(word: str):
+    w = word.lower().strip(",.;:!?")
+    if w.endswith("s") and w[:-1] in WEEKDAY_NAMES:
+        w = w[:-1]
+    for i, name in enumerate(WEEKDAY_NAMES):
+        if w == DAGEN[i] or (len(w) >= 3 and name.startswith(w)):
+            return i
+    return None
+
+
+def _clean_reminder_text(text: str) -> str:
+    t = URL_ANY.sub(" ", text)
+    t = NAG_UNTIL_RE.sub(" ", t)
+    t = NAG_RE.sub(" ", t)
+    t = re.sub(r"\b(?:elk(?:e)?|ieder(?:e)?)\s+(?:dag|week|\w+dag\w*|ma|di|wo|do|vr|za|zo)"
+               r"(?:\s*(?:,|en)\s*\w+dag\w*|\s*(?:,|en)\s*(?:ma|di|wo|do|vr|za|zo)\b)*", " ", t, flags=re.I)
+    t = re.sub(r"\b(?:om|vanaf|tegen|rond)\s+\d{1,2}(?:[:.]\d{2})?\s*(?:uur|u)?\b|\b\d{1,2}[:.]\d{2}\b|\b\d{1,2}\s*uur\b", " ", t, flags=re.I)
+    t = re.sub(r"\bover\s+\d+\s*(?:minuten|minuut|min|uur|kwartier)\b|\bover\s+een\s+(?:kwartier|uur|half uur)\b", " ", t, flags=re.I)
+    t = re.sub(r"\b(?:vandaag|morgen|overmorgen|vanavond|vanmiddag|vanochtend|dagelijks|wekelijks|maandag|dinsdag|"
+               r"woensdag|donderdag|vrijdag|zaterdag|zondag)\w*\b", " ", t, flags=re.I)
+    t = re.sub(r"^\s*(?:kun je|kan je|wil je|wil jij)?\s*(?:mij|me)?\s*(?:herinner\w*|stuur|zeg|geef|zet|wek)\s+(?:mij|me)?\b", " ", t, flags=re.I)
+    t = re.sub(r"\b(?:een\s+)?(?:herinnering|seintje|melding|bericht)(?:\s+(?:voor|boor|om|dat|aan|over))?\b", " ", t, flags=re.I)
+    t = re.sub(r"\b(?:hier|hiervoor|eraan|daaraan|aan|dat|om te|please|graag|aub|alsjeblieft)\b", " ", t, flags=re.I)
+    t = re.sub(r"\s+", " ", t).strip(" ,.;:!?-")
+    t = re.sub(r"^(?:me|mij|ik|de|het|een)\s+", "", t, flags=re.I)
+    return t
+
+
+def parse_reminder_free(text: str, now: datetime):
+    """Herinnering in een vaste vorm lezen zonder Gemini. Geeft een dict zoals extract_reminder, of None."""
+    # Na middernacht bedoelt iemand met "morgen" meestal de dag die net begonnen is.
+    shift = 1 if now.hour < 5 else 0
+    quote = QUOTE_RE.search(text)
+    colon = re.search(r"[:;](?![\d/])\s*(.+)$", text)
+    if quote:
+        what = (quote.group(1) or quote.group(2)).strip()
+        when_text = text[:quote.start()] + " " + text[quote.end():]
+    elif colon and len(colon.group(1).strip()) > 1:
+        what = colon.group(1).strip()
+        when_text = text[:colon.start()]
+    else:
+        what, when_text = "", text
+    when_low = when_text.lower()
+    clock = None
+    c = CLOCK_FREE.search(when_low)
+    if c:
+        clock = (int(c.group(1)), int(c.group(2) or 0))
+
+    days = []
+    every = re.search(r"\b(?:elk(?:e)?|ieder(?:e)?)\s+(.+)", when_low)
+    if every:
+        for word in re.split(r"[\s,]+", every.group(1)):
+            if word in ("en", ""):
+                continue
+            if re.fullmatch(r"werkdag\w*|doordeweekse", word):
+                days += [0, 1, 2, 3, 4]
+                continue
+            if re.fullmatch(r"weekend\w*", word):
+                days += [5, 6]
+                continue
+            d = _weekday(word)
+            if d is None:
+                break
+            days.append(d)
+    if not what:
+        what = _clean_reminder_text(text)
+    urls = URL_ANY.findall(text)
+    if urls and not any(u in what for u in urls):
+        # "Stuur me hier morgen een herinnering voor": de link is waar het om gaat.
+        what = (what + " " + " ".join(urls)).strip() if len(what.split()) >= 2 else " ".join(urls)
+    what = what[:500] or "herinnering"
+
+    nag = NAG_RE.search(when_low)
+    if nag:
+        minutes = 30 if (nag.group(1) or "") == "half" else 15 if "kwartier" in nag.group(0) else \
+            int(nag.group(2)) if nag.group(2) else 60
+        minutes = max(15, min(minutes, 24 * 60))
+        start = now.date() + timedelta(days=(2 - shift) if "overmorgen" in when_low else
+                                       (1 - shift) if "morgen" in when_low else 0)
+        if clock:
+            due = datetime(start.year, start.month, start.day, clock[0], clock[1], tzinfo=TZ)
+            if due <= now:
+                due += timedelta(days=1)
+        else:
+            due = now + timedelta(minutes=minutes) if start == now.date() else \
+                datetime(start.year, start.month, start.day, 9, 0, tzinfo=TZ)
+        return {"text": what, "due": due, "zeur": minutes}
+
+    if days and clock:
+        return {"text": what, "repeat": {"type": "wekelijks", "hour": clock[0], "minute": clock[1],
+                                         "days": sorted({(d + 1) % 7 for d in days})}}
+    if re.search(r"\b(?:elke|iedere)\s+dag\b|\bdagelijks\b", when_low) and clock:
+        return {"text": what, "repeat": {"type": "dagelijks", "hour": clock[0], "minute": clock[1]}}
+    if every:
+        return None   # "elke ..." die we niet snappen: Gemini laten proberen
+
+    over = re.search(r"\bover\s+(\d+|een|een half)\s*(minuten|minuut|min|uur|kwartier)\b", when_low)
+    if over:
+        n = 1 if over.group(1).startswith("een") else int(over.group(1))
+        unit = over.group(2)
+        mins = n * 15 if unit == "kwartier" else n * 60 if unit == "uur" else n
+        if over.group(1) == "een half":
+            mins = 30
+        return {"text": what, "due": now + timedelta(minutes=mins)}
+
+    day = None
+    if "overmorgen" in when_low:
+        day = now.date() + timedelta(days=2 - shift)
+    elif re.search(r"\bmorgen\b", when_low):
+        day = now.date() + timedelta(days=1 - shift)
+    elif re.search(r"\bvandaag|vanavond|vanmiddag|vanochtend\b", when_low):
+        day = now.date()
+    else:
+        for word in re.findall(r"[a-z]+", when_low):
+            d = _weekday(word) if len(word) >= 5 else None   # korte woorden ("do", "zo") zijn te vaak gewone woorden
+            if d is not None:
+                ahead = (d - now.weekday()) % 7 or 7
+                day = now.date() + timedelta(days=ahead)
+                break
+    if day is None and not clock:
+        return None
+    if day is None:
+        due = now.replace(hour=clock[0], minute=clock[1], second=0, microsecond=0)
+        if due <= now:
+            due += timedelta(days=1)
+    else:
+        hh, mm = clock or (9, 0)
+        due = datetime(day.year, day.month, day.day, hh, mm, tzinfo=TZ)
+        if due <= now:
+            return None
+    return {"text": what, "due": due}
+
+
 async def extract_reminder(text: str):
-    """Laat Gemini een herinnering in gewone taal omzetten. Geeft een dict of None."""
+    """Herinnering in gewone taal omzetten (eerst zelf, anders met Gemini). Geeft een dict of None."""
     now = datetime.now(TZ)
+    free = parse_reminder_free(text, now)
+    if free:
+        return free
     prompt = REMINDER_PROMPT.format(now=f"{now.isoformat(timespec='minutes')} ({DAGEN[now.weekday()]})")
     response = await generate(text, prompt, json_output=True)
     try:
@@ -2230,7 +2499,9 @@ async def cmd_verwijder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     save_json(REMINDERS_FILE, [x for x in load_json(REMINDERS_FILE) if x["id"] != r["id"]])
     for job in context.job_queue.get_jobs_by_name(str(r["id"])):
         job.schedule_removal()
-    await update.effective_message.reply_text(f"Verwijderd: {r['text']}")
+    remember_deleted([r])
+    await update.effective_message.reply_text(
+        f"Verwijderd: {describe(r)}: {r['text']}\n(Per ongeluk? Stuur 'undo', dan zet ik hem terug.)")
 
 
 # ---------- Lijsten: boodschappen en taken ----------
@@ -3467,6 +3738,13 @@ async def api_groepherinnering(request):
     person = jid.endswith("@s.whatsapp.net")                    # herinnering of bericht voor één persoon
     if not (jid.endswith("@g.us") or person) or not text:
         return jres({"antwoorden": ["Gebruik: herinner Lange Leidse: elke dinsdag om 20:00 papier aan de straat"]})
+    if not message:
+        # "stuur in de groep elke maandag om 21:50; "mannen, afval!"": wat tussen aanhalingstekens staat, gaat precies zo
+        q = QUOTE_RE.search(text)
+        semi = re.search(r";\s*(.+)$", text)
+        if q or semi:
+            message = (q.group(1) or q.group(2)).strip() if q else semi.group(1).strip().strip("\"“”'‘’")
+            text = (text[:q.start()] + " bericht " + text[q.end():]) if q else text[:semi.start()] + " bericht"
     if len(group_reminders(jid)) >= GROUP_REMINDER_MAX:
         return jres({"antwoorden": [f"Deze groep heeft al {GROUP_REMINDER_MAX} herinneringen. Haal er eerst een weg."]})
     try:
@@ -4020,15 +4298,28 @@ async def fetch_page(url: str):
     return title, strip_tags(raw)[:15000]
 
 
+VIDEO_SITES = re.compile(r"https?://(?:[\w-]+\.)*(?:tiktok\.com|instagram\.com|youtube\.com|youtu\.be|"
+                         r"facebook\.com|fb\.watch|x\.com|twitter\.com|snapchat\.com)/", re.IGNORECASE)
+
+
 async def summarize_link(msg, url: str, question: str) -> None:
+    async def fail(text: str) -> None:
+        await msg.reply_text(text)
+        # Toch onthouden, zodat "zet die link in een herinnering" daarna werkt.
+        remember(msg.chat_id, f"{url} {question}".strip(), text)
+
+    if VIDEO_SITES.match(url):
+        await fail("Video's van TikTok, Instagram of YouTube kan ik niet bekijken. Wil je er een herinnering "
+                   "voor? Zeg bijvoorbeeld: 'herinner me morgen om 9:00 aan die link'.")
+        return
     try:
         title, text = await fetch_page(url)
     except Exception as exc:
         log.warning("Link ophalen mislukt (%s): %s", url, exc)
-        await msg.reply_text(f"Die pagina kon ik niet ophalen ({str(exc)[:80]}).")
+        await fail(f"Die pagina kon ik niet ophalen ({str(exc)[:80]}).")
         return
     if len(text) < 300:
-        await msg.reply_text(
+        await fail(
             "Ik kon bijna geen tekst van die pagina halen. Waarschijnlijk staat het artikel "
             "achter een betaalmuur of wordt het pas in de browser geladen."
         )
@@ -4444,9 +4735,18 @@ async def messages_question(text: str) -> str | None:
     return answer or None
 
 
+DIRECT_REMINDER_RE = re.compile(r"^\s*(?:kun je|kan je|wil je)?\s*(?:mij|me)?\s*herinner\w*\s+(?:me|mij)\b"
+                                r"|\bstuur\s+(?:me|mij)\b.*\bherinnering|\bherinnering\b.*https?://|https?://.*\bherinnering",
+                                re.IGNORECASE | re.DOTALL)
+
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, routed: bool = False) -> None:
     msg = update.effective_message
     counted = None if routed else await messages_question(text)
+    if not counted and DONE_RE.match(text):
+        counted = nag_done(context.application)
+    if not counted and UNDO_RE.match(text) and len(text) < 40:
+        counted = undo_delete(context.application)
     if counted:
         await msg.reply_text(counted)
         remember(msg.chat_id, text, counted)
@@ -4485,13 +4785,18 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
         return
 
     url_match = URL_RE.search(text)
+    if url_match and REMINDER_HINT.search(text):
+        url_match = None   # "stuur me hier morgen een herinnering voor": een herinnering mét link, geen samenvatting
     if url_match:
         url = url_match.group(0).rstrip(".,)")
         question = (text[:url_match.start()] + text[url_match.end():]).strip()
         await summarize_link(msg, url, question)
         return
 
-    if not routed:
+    # Een gewone herinnering voor jezelf in een vaste vorm: meteen zetten, zonder Gemini (scheelt quotum).
+    direct = (not routed and DIRECT_REMINDER_RE.search(text)
+              and parse_reminder_free(text, datetime.now(TZ)) is not None)
+    if not routed and not direct:
         # Eerst de assistent met functies. Lukt Gemini niet, dan de oude verdeler als reserve.
         try:
             if await agent_turn(update, context, text):
@@ -4546,20 +4851,37 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
                 log.error("Fout bij verzoek lezen: %s", exc)
 
     if REMINDER_HINT.search(text):
+        quota_hit = False
         try:
             found = await extract_reminder(text)
         except Exception as exc:
             log.error("Fout bij herinnering lezen: %s", exc)
             found = None
+            quota_hit = "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc)
         if found:
+            what = found["text"]
+            if re.search(r"\b(die|deze|de|dat)\s+link\b", text, re.IGNORECASE) and not URL_ANY.search(what):
+                # "Geef me die link als herinnering": de laatste link uit het gesprek erbij zetten.
+                link = last_link(msg.chat_id)
+                if link:
+                    what = re.sub(r"(?i)\b(geef me\s+)?(die|deze|de|dat)\s+link\b", "", what).strip(" ,.:") or "Bekijken"
+                    what = f"{what}: {link}" if what.lower() not in ("bekijken", "herinnering") else link
             r = create_reminder(
-                context.application, msg.chat_id, found["text"],
-                due=found.get("due"), repeat=found.get("repeat"),
+                context.application, msg.chat_id, what,
+                due=found.get("due"), repeat=found.get("repeat"), nag=found.get("zeur") or 0,
             )
+            extra = f"\nIk blijf elke {r['zeur']} min herinneren tot je 'gedaan' zegt." if r.get("zeur") else ""
             await msg.reply_text(
-                f"Oké, herinnering gezet: {describe(r)}: {r['text']}\n"
-                "(Klopt het niet? Bekijk /lijst en gebruik /verwijder.)"
+                f"Oké, herinnering gezet: {describe(r)}: {r['text']}{extra}\n"
+                "(Klopt het niet? Bekijk /lijst. Weg: /verwijder nummer, terug: undo.)"
             )
+            remember(msg.chat_id, text, f"Herinnering gezet: {r['text']}")
+            return
+        if quota_hit:
+            await msg.reply_text(
+                "Die herinnering kon ik niet zelf lezen, en Gemini is op tot "
+                f"{quota_reset_time():%H:%M}. Probeer een vaste vorm, bijvoorbeeld: "
+                "'herinner me morgen om 9:00 tandarts' of 'herinner me elke maandag om 21:50: afval'.")
             return
 
     try:
