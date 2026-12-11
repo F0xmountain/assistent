@@ -2273,6 +2273,22 @@ NAG_RE = re.compile(r"\b(?:elk(?:e)?|ieder(?:e)?)\s+(?:(half)\s+uur|uur|(\d{1,3}
 NAG_UNTIL_RE = re.compile(r"\b(?:tot(?:dat)?|totdat)\s+ik\b.*$|\bblijf\s+(?:me\s+)?\w+.*$", re.IGNORECASE)
 
 
+OVER_RE = re.compile(r"\bover\s+(\d+(?:[.,]\d+)?|een|een half|anderhalf|half)\s*(minuten|minuut|min|uur|uren|kwartier|u)\b",
+                     re.IGNORECASE)
+
+
+def over_delay(text: str):
+    """'over 1 uur', 'over 10 min', 'over een kwartier', 'over anderhalf uur' -> timedelta, of None."""
+    m = OVER_RE.search(text)
+    if not m:
+        return None
+    n = m.group(1).lower()
+    num = 1.5 if n == "anderhalf" else 0.5 if n in ("half", "een half") else 1 if n == "een" else float(n.replace(",", "."))
+    unit = m.group(2).lower()
+    mins = num * 15 if unit == "kwartier" else num * 60 if unit in ("uur", "uren", "u") else num
+    return timedelta(minutes=max(1, round(mins)))
+
+
 def _weekday(word: str):
     w = word.lower().strip(",.;:!?")
     if w.endswith("s") and w[:-1] in WEEKDAY_NAMES:
@@ -2290,7 +2306,7 @@ def _clean_reminder_text(text: str) -> str:
     t = re.sub(r"\b(?:elk(?:e)?|ieder(?:e)?)\s+(?:dag|week|\w+dag\w*|ma|di|wo|do|vr|za|zo)"
                r"(?:\s*(?:,|en)\s*\w+dag\w*|\s*(?:,|en)\s*(?:ma|di|wo|do|vr|za|zo)\b)*", " ", t, flags=re.I)
     t = re.sub(r"\b(?:om|vanaf|tegen|rond)\s+\d{1,2}(?:[:.]\d{2})?\s*(?:uur|u)?\b|\b\d{1,2}[:.]\d{2}\b|\b\d{1,2}\s*uur\b", " ", t, flags=re.I)
-    t = re.sub(r"\bover\s+\d+\s*(?:minuten|minuut|min|uur|kwartier)\b|\bover\s+een\s+(?:kwartier|uur|half uur)\b", " ", t, flags=re.I)
+    t = OVER_RE.sub(" ", t)
     t = re.sub(r"\b(?:vandaag|morgen|overmorgen|vanavond|vanmiddag|vanochtend|dagelijks|wekelijks|maandag|dinsdag|"
                r"woensdag|donderdag|vrijdag|zaterdag|zondag)\w*\b", " ", t, flags=re.I)
     t = re.sub(r"^\s*(?:kun je|kan je|wil je|wil jij)?\s*(?:mij|me)?\s*(?:herinner\w*|stuur|zeg|geef|zet|wek)\s+(?:mij|me)?\b", " ", t, flags=re.I)
@@ -2316,6 +2332,9 @@ def parse_reminder_free(text: str, now: datetime):
     else:
         what, when_text = "", text
     when_low = when_text.lower()
+    # "over 1 uur" is een duur, geen kloktijd (01:00): die eerst apart lezen en weghalen.
+    delay = over_delay(when_low)
+    when_low = OVER_RE.sub(" ", when_low)
     clock = None
     c = CLOCK_FREE.search(when_low)
     if c:
@@ -2352,7 +2371,9 @@ def parse_reminder_free(text: str, now: datetime):
         minutes = max(15, min(minutes, 24 * 60))
         start = now.date() + timedelta(days=(2 - shift) if "overmorgen" in when_low else
                                        (1 - shift) if "morgen" in when_low else 0)
-        if clock:
+        if delay:
+            due = now + delay
+        elif clock:
             due = datetime(start.year, start.month, start.day, clock[0], clock[1], tzinfo=TZ)
             if due <= now:
                 due += timedelta(days=1)
@@ -2369,14 +2390,8 @@ def parse_reminder_free(text: str, now: datetime):
     if every:
         return None   # "elke ..." die we niet snappen: Gemini laten proberen
 
-    over = re.search(r"\bover\s+(\d+|een|een half)\s*(minuten|minuut|min|uur|kwartier)\b", when_low)
-    if over:
-        n = 1 if over.group(1).startswith("een") else int(over.group(1))
-        unit = over.group(2)
-        mins = n * 15 if unit == "kwartier" else n * 60 if unit == "uur" else n
-        if over.group(1) == "een half":
-            mins = 30
-        return {"text": what, "due": now + timedelta(minutes=mins)}
+    if delay:
+        return {"text": what, "due": now + delay}
 
     day = None
     if "overmorgen" in when_low:
@@ -4735,6 +4750,67 @@ async def messages_question(text: str) -> str | None:
     return answer or None
 
 
+# Correctie vlak na het zetten: "nee vandaag", "nee om 11:00", "niet morgen maar vrijdag", "over een half uur".
+last_set: dict = {}   # chat_id -> (reminder-id, tijdstip)
+CORRECTION_RE = re.compile(r"^\s*(?:nee|neej|nope|niet|fout|klopt niet|ik bedoel|bedoel|maak (?:er|het) (?:maar )?|moet|toch|liever)\b",
+                           re.IGNORECASE)
+
+
+def correct_last_reminder(app, chat_id: int, text: str) -> str | None:
+    info = last_set.get(chat_id)
+    if not info or time.monotonic() - info[1] > 900 or len(text) > 80 or not CORRECTION_RE.match(text):
+        return None
+    reminders = load_json(REMINDERS_FILE)
+    r = next((x for x in reminders if x["id"] == info[0]), None)
+    if r is None:
+        return None
+    now = datetime.now(TZ)
+    low = text.lower()
+    delay = over_delay(low)
+    low = OVER_RE.sub(" ", low)
+    c = CLOCK_FREE.search(low)
+    clock = (int(c.group(1)), int(c.group(2) or 0)) if c else None
+    if r.get("repeat"):
+        if not clock:
+            return None
+        r["repeat"]["hour"], r["repeat"]["minute"] = clock
+        new = None
+    else:
+        old = datetime.fromisoformat(r["due"])
+        day = None
+        if re.search(r"\bvandaag|vanavond|vanmiddag|vanochtend|straks|zo meteen\b", low):
+            day = now.date()
+        elif "overmorgen" in low:
+            day = now.date() + timedelta(days=2)
+        elif re.search(r"\bmorgen\b", low):
+            day = now.date() + timedelta(days=1)
+        else:
+            for word in re.findall(r"[a-z]+", low):
+                d = _weekday(word) if len(word) >= 5 else None
+                if d is not None:
+                    day = now.date() + timedelta(days=(d - now.weekday()) % 7 or 7)
+                    break
+        if delay:
+            new = now + delay
+        elif day or clock:
+            d = day or old.date()
+            hh, mm = clock or (old.hour, old.minute)
+            new = datetime(d.year, d.month, d.day, hh, mm, tzinfo=TZ)
+            if new <= now:
+                # "nee vandaag" terwijl die tijd al voorbij is: zo snel mogelijk (zeur: na één ronde).
+                new = now + timedelta(minutes=int(r.get("zeur") or 0) or 5)
+        else:
+            return None
+        r["due"] = new.isoformat()
+        r.pop("missed", None)
+    save_json(REMINDERS_FILE, reminders)
+    for job in app.job_queue.get_jobs_by_name(str(r["id"])):
+        job.schedule_removal()
+    schedule(app, r, new)
+    last_set[chat_id] = (r["id"], time.monotonic())
+    return f"✏️ Aangepast: {describe(r)}: {r['text']}"
+
+
 DIRECT_REMINDER_RE = re.compile(r"^\s*(?:kun je|kan je|wil je)?\s*(?:mij|me)?\s*herinner\w*\s+(?:me|mij)\b"
                                 r"|\bstuur\s+(?:me|mij)\b.*\bherinnering|\bherinnering\b.*https?://|https?://.*\bherinnering",
                                 re.IGNORECASE | re.DOTALL)
@@ -4747,6 +4823,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
         counted = nag_done(context.application)
     if not counted and UNDO_RE.match(text) and len(text) < 40:
         counted = undo_delete(context.application)
+    if not counted and not routed:
+        counted = correct_last_reminder(context.application, msg.chat_id, text)
     if counted:
         await msg.reply_text(counted)
         remember(msg.chat_id, text, counted)
@@ -4870,6 +4948,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
                 context.application, msg.chat_id, what,
                 due=found.get("due"), repeat=found.get("repeat"), nag=found.get("zeur") or 0,
             )
+            last_set[msg.chat_id] = (r["id"], time.monotonic())
             extra = f"\nIk blijf elke {r['zeur']} min herinneren tot je 'gedaan' zegt." if r.get("zeur") else ""
             await msg.reply_text(
                 f"Oké, herinnering gezet: {describe(r)}: {r['text']}{extra}\n"
